@@ -1,6 +1,6 @@
 //! Runtime FFI binding to the CUDA shared library `libgpu_kernel.so`.
 
-use crate::trace::{CompiledProgram, GpuHit, GpuOp, GpuTerm};
+use crate::trace::{CompiledProgram, GpuBitOut, GpuHit, GpuLc, GpuOp, GpuTerm};
 use anyhow::{anyhow, Context, Result};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -10,6 +10,10 @@ type CreateFn = unsafe extern "C" fn(
     *const GpuOp,
     u32,
     *const GpuTerm,
+    u32,
+    *const GpuLc,
+    u32,
+    *const GpuBitOut,
     u32,
     u32,
     u32,
@@ -64,8 +68,9 @@ impl GpuWorker {
             // so epochs with large padded trees still fit on a 24GB RTX 4090.
             let max_leaves = program.padded_leaves;
             let num_nodes = (max_leaves - 1) / 7;
-            let nodes_needed = num_nodes + program.raw_leaves;
-            let per_witness = ((program.raw_leaves as u64) + (nodes_needed as u64)) * 32;
+            // Leaves (raw_leaves*32) + internal Merkle nodes only (num_nodes*32);
+            // leaf hashes are fused into the bottom parent hash kernel.
+            let per_witness = ((program.raw_leaves as u64) + (num_nodes as u64)) * 32;
             let budget: u64 = 18u64 * 1024 * 1024 * 1024;
             let mut eff_batch = batch.min((budget / per_witness.max(1)).max(1) as u32);
             if eff_batch > 64 {
@@ -78,6 +83,10 @@ impl GpuWorker {
                 program.ops.len() as u32,
                 program.terms.as_ptr(),
                 program.terms.len() as u32,
+                program.lcs.as_ptr(),
+                program.lcs.len() as u32,
+                program.bit_outs.as_ptr(),
+                program.bit_outs.len() as u32,
                 program.public_len,
                 program.raw_leaves,
                 program.padded_leaves,

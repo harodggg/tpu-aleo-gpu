@@ -68,7 +68,7 @@ enum Cmd {
         /// Worker login, e.g. harodggg.gpu
         #[arg(long)]
         worker: String,
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 4096)]
         batch: u32,
         #[arg(long, default_value_t = 10)]
         report_secs: u64,

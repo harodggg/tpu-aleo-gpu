@@ -17,9 +17,17 @@
 
 struct Fe { uint32_t w[NL]; };
 struct GpuTerm { uint32_t leaf; uint32_t kind; uint64_t c[4]; };
+struct GpuLc { uint32_t start; uint32_t len; };
+struct GpuBitOut { uint32_t out_leaf; uint32_t bit; };
 struct GpuOp {
-    uint32_t kind, out_leaf, imm;
-    uint32_t a_start, a_len, b_start, b_len, c_start, c_len;
+    uint32_t kind;
+    uint32_t out_leaf;
+    uint32_t imm;
+    uint32_t a_lc;
+    uint32_t b_lc;
+    uint32_t c_lc;
+    uint32_t out_start;
+    uint32_t out_count;
 };
 struct GpuHit { uint32_t generation; uint32_t _pad; uint64_t counter; uint64_t proof_target; };
 
@@ -293,11 +301,13 @@ __device__ __forceinline__ void arr_sub_5_4(uint32_t r[5], const uint32_t b[4]) 
     if (borrow) r[4] -= 1u;
 }
 
-__device__ __forceinline__ Fe lc_eval(const GpuTerm* terms, uint32_t start, uint32_t len,
+__device__ __forceinline__ Fe lc_eval(const GpuTerm* terms, const GpuLc* lcs, uint32_t lc_id,
                                       const Fe* leaves, uint32_t n, uint32_t w) {
+    if (lc_id == 0xffffffffu) return fe_zero();
+    GpuLc lc = lcs[lc_id];
     Fe acc = fe_zero();
-    for (uint32_t i=0;i<len;i++) {
-        GpuTerm t = terms[start + i];
+    for (uint32_t i=0;i<lc.len;i++) {
+        GpuTerm t = terms[lc.start + i];
         Fe v = leaves[(size_t)t.leaf * n + w];
         if (t.kind == 0) {
             acc = fe_add(acc, v);
@@ -313,30 +323,41 @@ __device__ __forceinline__ Fe lc_eval(const GpuTerm* terms, uint32_t start, uint
     return acc;
 }
 
-__global__ void witness_kernel(const GpuOp* ops, uint32_t nops, const GpuTerm* terms,
-                               Fe* leaves, uint32_t n) {
+__global__ void witness_kernel(const GpuOp* ops, uint32_t nops,
+                               const GpuTerm* terms, const GpuLc* lcs,
+                               const GpuBitOut* bit_outs, Fe* leaves, uint32_t n) {
     uint32_t w = blockIdx.x * blockDim.x + threadIdx.x;
     if (w >= n) return;
     for (uint32_t i=0;i<nops;i++) {
         GpuOp op = ops[i];
+        if (op.kind == 13) { // grouped field_to_bit
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
+            Fe normal = from_mont(a);
+            for (uint32_t k=0;k<op.out_count;k++) {
+                GpuBitOut bo = bit_outs[op.out_start + k];
+                uint32_t bit = (normal.w[bo.bit >> 5] >> (bo.bit & 31)) & 1u;
+                leaves[(size_t)bo.out_leaf * n + w] = bit ? fe_one_mont() : fe_zero();
+            }
+            continue;
+        }
         Fe out;
         if (op.kind == 0) { // mul
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
-            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
+            Fe b = lc_eval(terms, lcs, op.b_lc, leaves, n, w);
             out = mont_mul(a, b);
         } else if (op.kind == 1) { // field_inv_or_one
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
             out = fe_is_zero(a) ? fe_one_mont() : fe_inv_mont(a);
         } else if (op.kind == 11) { // inv: inverse of zero is zero
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
             out = fe_is_zero(a) ? fe_zero() : fe_inv_mont(a);
         } else if (op.kind == 12) { // div: a / b, with b==0 treated as 1
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
-            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
+            Fe b = lc_eval(terms, lcs, op.b_lc, leaves, n, w);
             out = fe_is_zero(b) ? a : mont_mul(a, fe_inv_mont(b));
         } else if (op.kind == 10) { // udivbit: unsigned div/rem bit for div.w/rem.w/shr.w
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
-            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
+            Fe b = lc_eval(terms, lcs, op.b_lc, leaves, n, w);
             Fe na = from_mont(a);
             Fe nb = from_mont(b);
             uint32_t A[4] = {na.w[0], na.w[1], na.w[2], na.w[3]};
@@ -360,13 +381,13 @@ __global__ void witness_kernel(const GpuOp* ops, uint32_t nops, const GpuTerm* t
                                   : ((q[kbit >> 5] >> (kbit & 31)) & 1u);
             out = bit ? fe_one_mont() : fe_zero();
         } else if (op.kind == 2) { // ternary / bool_ternary
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
-            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
-            Fe c = lc_eval(terms, op.c_start, op.c_len, leaves, n, w);
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
+            Fe b = lc_eval(terms, lcs, op.b_lc, leaves, n, w);
+            Fe c = lc_eval(terms, lcs, op.c_lc, leaves, n, w);
             out = fe_is_zero(a) ? c : b;
         } else if (op.kind == 3 || op.kind == 4 || op.kind == 5 || op.kind == 8 || op.kind == 9) {
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
-            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
+            Fe b = lc_eval(terms, lcs, op.b_lc, leaves, n, w);
             bool ba = !fe_is_zero(a);
             bool bb = !fe_is_zero(b);
             bool res;
@@ -377,14 +398,9 @@ __global__ void witness_kernel(const GpuOp* ops, uint32_t nops, const GpuTerm* t
             else res = !(ba || bb);
             out = res ? fe_one_mont() : fe_zero();
         } else if (op.kind == 6) { // field_neq
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
-            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            Fe a = lc_eval(terms, lcs, op.a_lc, leaves, n, w);
+            Fe b = lc_eval(terms, lcs, op.b_lc, leaves, n, w);
             out = fe_eq(a, b) ? fe_zero() : fe_one_mont();
-        } else if (op.kind == 7) { // field_to_bit
-            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
-            Fe normal = from_mont(a);
-            uint32_t bit = (normal.w[op.imm >> 5] >> (op.imm & 31)) & 1u;
-            out = bit ? fe_one_mont() : fe_zero();
         } else {
             out = fe_zero();
         }
@@ -394,28 +410,11 @@ __global__ void witness_kernel(const GpuOp* ops, uint32_t nops, const GpuTerm* t
 
 __constant__ uint32_t ZERO_LEAF_HASH[8];
 
-__global__ void leaf_hash_kernel(const Fe* leaves, uint64_t* tree, uint32_t n,
-                                 uint32_t raw_leaves, uint32_t num_nodes) {
-    // Only real leaves are hashed/stored; padded leaves all have ZERO_LEAF_HASH.
-    size_t total = (size_t)raw_leaves * (size_t)n;
-    for (size_t task = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-         task < total;
-         task += (size_t)gridDim.x * blockDim.x) {
-        uint32_t leaf = (uint32_t)(task / n);
-        uint32_t w = (uint32_t)(task % n);
-        uint8_t pre[32];
-        Fe v = leaves[(size_t)leaf * n + w];
-        Fe normal = from_mont(v);
-        digest_to_preimage_leaf(normal, pre);
-        uint32_t dig[8];
-        sha3_256(pre, 32, dig);
-        uint64_t* out = tree + ((size_t)(num_nodes + leaf) * n + w) * 4;
-        memcpy(out, dig, 32);
-    }
-}
-
-__global__ void parent_hash_kernel(uint64_t* tree, uint32_t n, uint32_t start, uint32_t count,
-                                   uint32_t real_leaf_end) {
+__global__ void bottom_hash_kernel(const Fe* leaves, uint64_t* tree, uint32_t n,
+                                   uint32_t raw_leaves, uint32_t num_nodes,
+                                   uint32_t start, uint32_t count) {
+    // Fused leaf hashing + first parent level: leaf hashes are never stored in
+    // global memory, which cuts per-witness tree memory to internal nodes only.
     size_t total = (size_t)count * (size_t)n;
     for (size_t task = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
          task < total;
@@ -425,13 +424,40 @@ __global__ void parent_hash_kernel(uint64_t* tree, uint32_t n, uint32_t start, u
         uint32_t words[8][8];
         uint32_t first_child = p * 8u + 1u;
         for (int j=0;j<8;j++) {
-            uint32_t child_idx = first_child + (uint32_t)j;
-            if (child_idx >= real_leaf_end) {
+            uint32_t leaf = (first_child + (uint32_t)j) - num_nodes;
+            if (leaf >= raw_leaves) {
                 memcpy(words[j], ZERO_LEAF_HASH, 32);
             } else {
-                const uint64_t* child = tree + ((size_t)child_idx * n + w) * 4;
-                memcpy(words[j], child, 32);
+                Fe v = leaves[(size_t)leaf * n + w];
+                Fe normal = from_mont(v);
+                uint8_t pre[32];
+                digest_to_preimage_leaf(normal, pre);
+                uint32_t dig[8];
+                sha3_256(pre, 32, dig);
+                memcpy(words[j], dig, 32);
             }
+        }
+        uint8_t pre[257];
+        fill_path_preimage(words, pre);
+        uint32_t dig[8];
+        sha3_256(pre, 257, dig);
+        uint64_t* out = tree + ((size_t)p * n + w) * 4;
+        memcpy(out, dig, 32);
+    }
+}
+
+__global__ void parent_hash_kernel(uint64_t* tree, uint32_t n, uint32_t start, uint32_t count) {
+    size_t total = (size_t)count * (size_t)n;
+    for (size_t task = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         task < total;
+         task += (size_t)gridDim.x * blockDim.x) {
+        uint32_t p = start + (uint32_t)(task / n);
+        uint32_t w = (uint32_t)(task % n);
+        uint32_t words[8][8];
+        uint32_t first_child = p * 8u + 1u;
+        for (int j=0;j<8;j++) {
+            const uint64_t* child = tree + ((size_t)(first_child + (uint32_t)j) * n + w) * 4;
+            memcpy(words[j], child, 32);
         }
         uint8_t pre[257];
         fill_path_preimage(words, pre);
@@ -487,13 +513,15 @@ __global__ void finalize_kernel(uint64_t* tree, const uint64_t* counters, uint32
 struct GpuWorkerC {
     GpuOp* d_ops;
     GpuTerm* d_terms;
+    GpuLc* d_lcs;
+    GpuBitOut* d_bitouts;
     Fe* d_leaves;
     uint64_t* d_tree;
     uint64_t* d_counters;
     uint32_t* d_hit_count;
     GpuHit* d_hits;
     uint64_t* d_proof_targets;
-    uint32_t nops, nterms, public_len, raw_leaves, padded_leaves, batch;
+    uint32_t nops, nterms, nlcs, nbitouts, public_len, raw_leaves, padded_leaves, batch;
     uint32_t max_leaves, num_nodes, tree_size, padding_depth;
 };
 
@@ -511,13 +539,15 @@ static uint8_t floor_log8(uint32_t v) {
 
 extern "C" void* gpu_worker_create(const GpuOp* ops, uint32_t nops,
                                    const GpuTerm* terms, uint32_t nterms,
+                                   const GpuLc* lcs, uint32_t nlcs,
+                                   const GpuBitOut* bitouts, uint32_t nbitouts,
                                    uint32_t public_len, uint32_t raw_leaves,
                                    uint32_t padded_leaves, uint32_t batch,
                                    const uint32_t* empty_hash,
                                    const uint32_t* zero_leaf_hash) {
     GpuWorkerC* w = new GpuWorkerC();
     memset(w, 0, sizeof(*w));
-    w->nops = nops; w->nterms = nterms;
+    w->nops = nops; w->nterms = nterms; w->nlcs = nlcs; w->nbitouts = nbitouts;
     w->public_len = public_len; w->raw_leaves = raw_leaves;
     w->padded_leaves = padded_leaves; w->batch = batch;
     // padded_leaves is expected to be next_power_of_8 built by the caller.
@@ -536,9 +566,17 @@ extern "C" void* gpu_worker_create(const GpuOp* ops, uint32_t nops,
     if (e != cudaSuccess) { set_err("cudaMalloc terms", e); delete w; return nullptr; }
     e = cudaMemcpy(w->d_terms, terms, (size_t)nterms * sizeof(GpuTerm), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) { set_err("copy terms", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_lcs, (size_t)(nlcs + 1) * sizeof(GpuLc));
+    if (e != cudaSuccess) { set_err("cudaMalloc lcs", e); delete w; return nullptr; }
+    e = cudaMemcpy(w->d_lcs, lcs, (size_t)nlcs * sizeof(GpuLc), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { set_err("copy lcs", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_bitouts, (size_t)(nbitouts + 1) * sizeof(GpuBitOut));
+    if (e != cudaSuccess) { set_err("cudaMalloc bitouts", e); delete w; return nullptr; }
+    e = cudaMemcpy(w->d_bitouts, bitouts, (size_t)nbitouts * sizeof(GpuBitOut), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { set_err("copy bitouts", e); delete w; return nullptr; }
     e = cudaMalloc(&w->d_leaves, (size_t)raw_leaves * batch * sizeof(Fe));
     if (e != cudaSuccess) { set_err("cudaMalloc leaves", e); delete w; return nullptr; }
-    e = cudaMalloc(&w->d_tree, (size_t)(w->num_nodes + raw_leaves) * batch * 32);
+    e = cudaMalloc(&w->d_tree, (size_t)w->num_nodes * batch * 32);
     if (e != cudaSuccess) { set_err("cudaMalloc tree", e); delete w; return nullptr; }
     e = cudaMalloc(&w->d_counters, (size_t)batch * sizeof(uint64_t));
     if (e != cudaSuccess) { set_err("cudaMalloc counters", e); delete w; return nullptr; }
@@ -558,7 +596,7 @@ extern "C" void* gpu_worker_create(const GpuOp* ops, uint32_t nops,
 extern "C" void gpu_worker_destroy(void* p) {
     if (!p) return;
     GpuWorkerC* w = (GpuWorkerC*)p;
-    cudaFree(w->d_ops); cudaFree(w->d_terms); cudaFree(w->d_leaves);
+    cudaFree(w->d_ops); cudaFree(w->d_terms); cudaFree(w->d_lcs); cudaFree(w->d_bitouts); cudaFree(w->d_leaves);
     cudaFree(w->d_tree); cudaFree(w->d_counters); cudaFree(w->d_hit_count);
     cudaFree(w->d_hits); cudaFree(w->d_proof_targets);
     delete w;
@@ -580,7 +618,7 @@ extern "C" int gpu_worker_run(void* p, const uint64_t* pub_leaves, const uint64_
     if (e != cudaSuccess) { set_err("memset hit_count", e); return 4; }
 
     uint32_t blocks = (n + 63u) / 64u;
-    witness_kernel<<<blocks, 64>>>(w->d_ops, w->nops, w->d_terms, w->d_leaves, n);
+    witness_kernel<<<blocks, 64>>>(w->d_ops, w->nops, w->d_terms, w->d_lcs, w->d_bitouts, w->d_leaves, n);
     e = cudaGetLastError(); if (e != cudaSuccess) { set_err("witness_kernel", e); return 5; }
 
     if (verify_mode && out_leaves_mont) {
@@ -588,15 +626,18 @@ extern "C" int gpu_worker_run(void* p, const uint64_t* pub_leaves, const uint64_
         if (e != cudaSuccess) { set_err("copy leaves back", e); return 6; }
     }
 
-    // Leaf hashing: only real leaves; padded leaves use ZERO_LEAF_HASH.
-    size_t total_tasks = (size_t)w->raw_leaves * n;
-    uint32_t lblocks = (uint32_t)((total_tasks + 255u) / 256u);
-    if (lblocks > 65535u) lblocks = 65535u;
-    leaf_hash_kernel<<<lblocks, 256>>>(w->d_leaves, w->d_tree, n, w->raw_leaves, w->num_nodes);
-    e = cudaGetLastError(); if (e != cudaSuccess) { set_err("leaf_hash_kernel", e); return 7; }
+    // Fused leaf hashing + bottom parent level; padded leaves use ZERO_LEAF_HASH.
+    uint32_t bottom_start = (w->num_nodes - 1u) / 8u;
+    uint32_t bottom_end = bottom_start * 8u + 1u;
+    uint32_t bottom_count = bottom_end - bottom_start;
+    size_t bottom_tasks = (size_t)bottom_count * n;
+    uint32_t bblocks = (uint32_t)((bottom_tasks + 127u) / 128u);
+    if (bblocks > 65535u) bblocks = 65535u;
+    bottom_hash_kernel<<<bblocks, 128>>>(w->d_leaves, w->d_tree, n, w->raw_leaves,
+                                         w->num_nodes, bottom_start, bottom_count);
+    e = cudaGetLastError(); if (e != cudaSuccess) { set_err("bottom_hash_kernel", e); return 7; }
 
-    uint32_t real_leaf_end = w->num_nodes + w->raw_leaves;
-    uint32_t start_index = w->num_nodes;
+    uint32_t start_index = bottom_start;
     while (start_index > 0) {
         uint32_t start = (start_index - 1u) / 8u;
         uint32_t end = start * 8u + 1u;
@@ -604,7 +645,7 @@ extern "C" int gpu_worker_run(void* p, const uint64_t* pub_leaves, const uint64_
         size_t tasks = (size_t)count * n;
         uint32_t pblocks = (uint32_t)((tasks + 127u) / 128u);
         if (pblocks > 65535u) pblocks = 65535u;
-        parent_hash_kernel<<<pblocks, 128>>>(w->d_tree, n, start, count, real_leaf_end);
+        parent_hash_kernel<<<pblocks, 128>>>(w->d_tree, n, start, count);
         e = cudaGetLastError(); if (e != cudaSuccess) { set_err("parent_hash_kernel", e); return 8; }
         start_index = start;
     }

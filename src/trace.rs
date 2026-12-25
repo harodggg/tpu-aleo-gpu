@@ -3,7 +3,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use num_bigint::BigUint;
 use num_traits::Zero;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -20,18 +20,33 @@ pub struct GpuTerm {
     pub c: [u64; 4],
 }
 
+pub const NO_LC: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuLc {
+    pub start: u32,
+    pub len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuBitOut {
+    pub out_leaf: u32,
+    pub bit: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuOp {
     pub kind: u32,
     pub out_leaf: u32,
     pub imm: u32,
-    pub a_start: u32,
-    pub a_len: u32,
-    pub b_start: u32,
-    pub b_len: u32,
-    pub c_start: u32,
-    pub c_len: u32,
+    pub a_lc: u32,
+    pub b_lc: u32,
+    pub c_lc: u32,
+    pub out_start: u32,
+    pub out_count: u32,
 }
 
 #[repr(C)]
@@ -46,6 +61,8 @@ pub struct GpuHit {
 pub struct CompiledProgram {
     pub ops: Vec<GpuOp>,
     pub terms: Vec<GpuTerm>,
+    pub lcs: Vec<GpuLc>,
+    pub bit_outs: Vec<GpuBitOut>,
     pub public_len: u32,
     pub raw_leaves: u32,
     pub padded_leaves: u32,
@@ -114,6 +131,68 @@ pub fn parse_field_hex(s: &str) -> Result<BigUint> {
 pub fn to_mont_limbs(v_normal: &BigUint) -> [u64; 4] {
     let m = (v_normal % p_big()) * r_big() % p_big();
     bigint_to_limbs(&m)
+}
+
+/// Canonicalize one linear combination (merge same-leaf terms mod p, fold the
+/// constant into leaf 0), deduplicate it globally, and append its terms/table entry
+/// on first use.
+fn intern_lc(
+    lc: &TraceLc,
+    public_len: u32,
+    p: &BigUint,
+    p_minus_one: &BigUint,
+    terms: &mut Vec<GpuTerm>,
+    lcs: &mut Vec<GpuLc>,
+    lc_map: &mut HashMap<Vec<(u32, [u64; 4])>, u32>,
+) -> Result<u32> {
+    let mut merged: HashMap<u32, BigUint> = HashMap::new();
+    {
+        let mut add = |leaf: u32, coeff: &BigUint| {
+            if coeff.is_zero() {
+                return;
+            }
+            let entry = merged.entry(leaf).or_insert_with(BigUint::zero);
+            let sum = (&*entry + coeff) % p;
+            *entry = sum;
+        };
+        if !lc.constant.is_zero() {
+            add(0, &lc.constant);
+        }
+        for (is_pub, idx, coeff) in &lc.terms {
+            if coeff.is_zero() {
+                continue;
+            }
+            let leaf = if *is_pub { *idx as u32 } else { public_len + (*idx as u32) };
+            add(leaf, coeff);
+        }
+    }
+    let mut entries: Vec<(u32, BigUint)> = merged
+        .into_iter()
+        .filter(|(_, v)| !v.is_zero())
+        .collect();
+    entries.sort_by_key(|(leaf, _)| *leaf);
+    let key: Vec<(u32, [u64; 4])> = entries
+        .iter()
+        .map(|(leaf, coeff)| (*leaf, bigint_to_limbs(coeff)))
+        .collect();
+    if let Some(&id) = lc_map.get(&key) {
+        return Ok(id);
+    }
+    let id = lcs.len() as u32;
+    let start = terms.len() as u32;
+    for (leaf, coeff) in entries {
+        if coeff == BigUint::from(1u32) {
+            terms.push(GpuTerm { leaf, kind: 0, c: [0; 4] });
+        } else if coeff == *p_minus_one {
+            terms.push(GpuTerm { leaf, kind: 1, c: [0; 4] });
+        } else {
+            terms.push(GpuTerm { leaf, kind: 2, c: to_mont_limbs(&coeff) });
+        }
+    }
+    let len = terms.len() as u32 - start;
+    lcs.push(GpuLc { start, len });
+    lc_map.insert(key, id);
+    Ok(id)
 }
 
 impl Trace {
@@ -246,6 +325,13 @@ impl Trace {
         let p = p_big();
         let p_minus_one = &p - 1u32;
         let mut terms: Vec<GpuTerm> = Vec::new();
+        let mut lcs: Vec<GpuLc> = Vec::new();
+        let mut lc_map: HashMap<Vec<(u32, [u64; 4])>, u32> = HashMap::new();
+        let mut bit_outs: Vec<GpuBitOut> = Vec::new();
+        let mut bit_groups: HashMap<u32, usize> = HashMap::new();
+        let mut group_bits: HashMap<u32, Vec<GpuBitOut>> = HashMap::new();
+        let mut group_pending: Vec<(usize, u32)> = Vec::new();
+        let mut written_leaves: HashSet<u32> = HashSet::new();
         let mut ops = Vec::with_capacity(self.ops.len());
 
         // Leaf 0 is the builtin public constant one; it is initialized by the host.
@@ -258,34 +344,6 @@ impl Trace {
                 .unwrap_or_else(BigUint::zero);
             pub_vals.push(bigint_to_limbs(&v));
         }
-
-        let push_lc = |lc: &TraceLc, terms: &mut Vec<GpuTerm>| -> (u32, u32) {
-            let start = terms.len() as u32;
-            let mut push_term = |leaf: u32, coeff: &BigUint| {
-                if coeff.is_zero() {
-                    return;
-                }
-                if *coeff == BigUint::from(1u32) {
-                    terms.push(GpuTerm { leaf, kind: 0, c: [0; 4] });
-                } else if *coeff == p_minus_one {
-                    terms.push(GpuTerm { leaf, kind: 1, c: [0; 4] });
-                } else {
-                    terms.push(GpuTerm {
-                        leaf,
-                        kind: 2,
-                        c: to_mont_limbs(coeff),
-                    });
-                }
-            };
-            if !lc.constant.is_zero() {
-                push_term(0, &lc.constant);
-            }
-            for (is_pub, idx, coeff) in &lc.terms {
-                let leaf = if *is_pub { *idx as u32 } else { public_len + *idx as u32 };
-                push_term(leaf, coeff);
-            }
-            (start, (terms.len() as u32) - start)
-        };
 
         for op in &self.ops {
             let kind = match op.op.as_str() {
@@ -304,30 +362,92 @@ impl Trace {
                 "div" => 12,
                 other => bail!("unsupported witness op {}", other),
             };
-            let (a_start, a_len) = push_lc(&op.a, &mut terms);
-            let (b_start, b_len) = push_lc(&op.b, &mut terms);
-            let (c_start, c_len) = push_lc(&op.c, &mut terms);
             let out_leaf = if op.out_is_public {
                 op.out_index as u32
             } else {
                 public_len + op.out_index as u32
             };
+            if !written_leaves.insert(out_leaf) {
+                bail!("trace SSA violation: leaf {} written more than once", out_leaf);
+            }
+            if kind == 7 {
+                // field_to_bit ops sharing the same canonical input LC are grouped:
+                // evaluate the LC and Montgomery->normal conversion once, then emit
+                // every requested bit into its own output leaf.
+                let lid = intern_lc(
+                    &op.a,
+                    public_len,
+                    &p,
+                    &p_minus_one,
+                    &mut terms,
+                    &mut lcs,
+                    &mut lc_map,
+                )?;
+                let idx = match bit_groups.get(&lid).copied() {
+                    Some(i) => i,
+                    None => {
+                        let i = ops.len();
+                        ops.push(GpuOp {
+                            kind: 13,
+                            out_leaf: 0,
+                            imm: 0,
+                            a_lc: lid,
+                            b_lc: NO_LC,
+                            c_lc: NO_LC,
+                            out_start: 0,
+                            out_count: 0,
+                        });
+                        bit_groups.insert(lid, i);
+                        group_pending.push((i, lid));
+                        i
+                    }
+                };
+                let _ = idx;
+                group_bits.entry(lid).or_default().push(GpuBitOut { out_leaf, bit: op.imm });
+                continue;
+            }
+            let (a_lc, b_lc, c_lc) = match kind {
+                0 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 12 => {
+                    let a = intern_lc(&op.a, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                    let b = intern_lc(&op.b, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                    (a, b, NO_LC)
+                }
+                1 | 11 => {
+                    let a = intern_lc(&op.a, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                    (a, NO_LC, NO_LC)
+                }
+                2 => {
+                    let a = intern_lc(&op.a, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                    let b = intern_lc(&op.b, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                    let c = intern_lc(&op.c, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                    (a, b, c)
+                }
+                _ => (NO_LC, NO_LC, NO_LC),
+            };
             ops.push(GpuOp {
                 kind,
                 out_leaf,
                 imm: op.imm,
-                a_start,
-                a_len,
-                b_start,
-                b_len,
-                c_start,
-                c_len,
+                a_lc,
+                b_lc,
+                c_lc,
+                out_start: 0,
+                out_count: 0,
             });
+        }
+
+        for (op_idx, lid) in group_pending {
+            let bits = group_bits.remove(&lid).unwrap_or_default();
+            ops[op_idx].out_start = bit_outs.len() as u32;
+            ops[op_idx].out_count = bits.len() as u32;
+            bit_outs.extend(bits);
         }
 
         Ok(CompiledProgram {
             ops,
             terms,
+            lcs,
+            bit_outs,
             public_len,
             raw_leaves,
             padded_leaves: self.padded_leaves,

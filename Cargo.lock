@@ -43,6 +43,8 @@ dependencies = [
  "snarkvm-circuit-network",
  "snarkvm-circuit-types",
  "snarkvm-console-account",
+ "snarkvm-console-algorithms",
+ "snarkvm-console-collections",
  "snarkvm-console-network",
  "snarkvm-console-program",
  "snarkvm-console-types",
@@ -1518,8 +1520,6 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-integers"
 version = "5.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32ef798e2f78389fe2e36a0e66d655378e553dfdf92b67e6cc76ca7db2f71d70"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",

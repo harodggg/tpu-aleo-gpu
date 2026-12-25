@@ -57,6 +57,38 @@ export ALEO_GPU_LIB=./libgpu_kernel.so RUST_LOG=info
 
 `--worker` without "gpu" is automatically suffixed with `.gpu`.
 
+## Optimization M1 (LC CSE + field_to_bit grouping + fused Merkle bottom)
+
+Implemented:
+
+- `src/trace.rs`: canonicalize each operand LC (merge same-leaf coefficients mod p,
+  fold constants into leaf 0), global LC deduplication table (`GpuLc`), op references
+  LC ids, SSA duplicate-write assertion; only the LCs actually used by each op are kept.
+- `field_to_bit`: all ops sharing the same canonical input LC are grouped into one
+  `kind=13` GPU op that evaluates the LC and `from_mont` once, then writes every
+  requested bit leaf (`GpuBitOut` table).
+- CUDA Merkle: `leaf_hash_kernel` + first parent level fused into `bottom_hash_kernel`;
+  leaf hashes are never stored in global memory; tree buffer only holds internal nodes.
+  This cuts per-witness VRAM from ~2.14MB to ~1.15MB, allowing batch 16384 to fit in
+  ~18GB (same footprint as old batch 8192) and raising occupancy.
+- Default `mine --batch` is now 4096; adaptive batch limit keeps ~18GiB device budget.
+- ptxas (`logs/ptxas-p1.log`): 0 spill loads/stores for all kernels; witness kernel
+  64 registers, 128B stack frame.
+
+Real RTX 4090 results (`logs/opt-p1-vast4090.log`, CUDA 12.4, sm_89):
+
+| Test | Before | After M1 | Speedup |
+| --- | --- | --- | --- |
+| verify-trace batch 1 / 64 / 4096 | 0 mismatch | **0 mismatch** (30,624 leaves) | — |
+| compiled ops / LC terms | 30,624 / 1,224,677 | **15,741 / 43,355** | 28x fewer terms |
+| bench batch 4096 | 8,867.54 proof/s | **28,568.80 proof/s** | **3.22x** |
+| bench batch 8192 | 14,916.38 proof/s | **36,575.67 proof/s** | **2.45x** |
+| bench batch 16384 (new) | — | **41,277.11 proof/s** | 4.65x vs old 4096 |
+
+Next bottlenecks: the remaining ~12,628 boolean ops still load/store 32B `Fe` leaves
+and do 8-limb zero checks (P2), LC terms with non-±1 coefficients still use full
+Montgomery CIOS (P3), and occupancy is still limited by 1 thread/witness (P4).
+
 ## First-version vast.ai RTX 4090 results (logs in `logs/`)
 
 All tests ran on a vast.ai RTX 4090 24GB (CUDA 12.4, driver 580.126.20).
