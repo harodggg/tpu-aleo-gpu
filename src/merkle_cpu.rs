@@ -94,6 +94,28 @@ pub fn one_leaf_hash_words() -> [u32; 8] {
     out
 }
 
+/// Constant hashes for all-padding subtrees at levels 0..=max_level.
+/// Level 0 is the zero leaf hash (`sha3(0x00 * 32)`); level l is the parent
+/// hash of 8 identical level-(l-1) hashes. Returned as a flat little-endian
+/// u32 array matching 4 u64 lanes per level.
+pub fn zero_subtree_hashes(max_level: usize) -> Vec<u32> {
+    let mut levels: Vec<[u8; DIGEST]> = Vec::with_capacity(max_level + 1);
+    let mut cur = sha3_256(&[0u8; DIGEST]);
+    levels.push(cur);
+    for _ in 0..max_level {
+        let children = [cur; ARITY];
+        cur = sha3_256(&path_preimage(&children));
+        levels.push(cur);
+    }
+    let mut out = Vec::with_capacity(levels.len() * 8);
+    for level in levels {
+        for i in 0..8 {
+            out.push(u32::from_le_bytes(level[i * 4..(i + 1) * 4].try_into().unwrap()));
+        }
+    }
+    out
+}
+
 pub fn root_to_proof_target(root: &[u8; DIGEST]) -> u64 {
     let mut value: u64 = 0;
     for i in 0..64 {

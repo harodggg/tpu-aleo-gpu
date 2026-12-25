@@ -33,7 +33,7 @@ type CreateFn = unsafe extern "C" fn(
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 type RunFn = unsafe extern "C" fn(
     *mut c_void,
-    *const u8,
+    *const u32,
     *const u64,
     *const u64,
     u32,
@@ -47,7 +47,7 @@ type RunFn = unsafe extern "C" fn(
 ) -> c_int;
 type RunProfiledFn = unsafe extern "C" fn(
     *mut c_void,
-    *const u8,
+    *const u32,
     *const u64,
     *const u64,
     u32,
@@ -67,10 +67,11 @@ type ErrorFn = unsafe extern "C" fn() -> *const c_char;
 pub type PhaseProfile = [u64; 7];
 
 /// Split, compact public leaves for a batch of witnesses:
-/// - `bools`: `[public_bool_count * n]` uint8 values (0/1), bool-major.
+/// - `bools`: `[public_bool_count * ceil(n/32)]` u32 bitsets (bool-major,
+///   one bit per witness in each 32-bit word).
 /// - `fields`: `[public_field_count * n * 4]` u64 limbs (Montgomery), field-major.
 pub struct PackedPublicLeaves {
-    pub bools: Vec<u8>,
+    pub bools: Vec<u32>,
     pub fields: Vec<u64>,
 }
 
@@ -104,24 +105,48 @@ impl GpuWorker {
             let run: RunFn = *lib.get(b"gpu_worker_run\0")?;
             let run_profiled: RunProfiledFn = *lib.get(b"gpu_worker_run_profiled\0")?;
             let last_error: ErrorFn = *lib.get(b"gpu_last_error\0")?;
-            // Adaptive batch size: compact bool leaves + field leaves + internal
-            // Merkle tree nodes (leaf hashes are fused into bottom_hash_kernel).
-            // Keep ~18GiB budget so large epochs still fit on a 24GB RTX 4090.
+            // Adaptive batch size: bit-packed bool leaves + field leaves + compact
+            // sparse Merkle tree nodes (only padding-free internal nodes; leaf hashes
+            // are fused into bottom_hash_kernel). Keep ~18GiB budget so large epochs
+            // still fit on a 24GB RTX 4090.
             let max_leaves = program.padded_leaves;
             let num_nodes = (max_leaves - 1) / 7;
+            let mut sparse_nodes = 0u64;
+            let mut divisor = 8u64;
+            while divisor <= max_leaves as u64 {
+                sparse_nodes += (program.raw_leaves as u64 + divisor - 1) / divisor;
+                divisor *= 8;
+            }
             // The tree buffer also serves as the temporary LC result cache during
-            // witness generation, so it must hold max(num_nodes, lc_count) slots.
-            let tree_slots = num_nodes.max(program.lcs.len() as u32);
+            // witness generation, so it must hold max(sparse_nodes, lc_count) slots.
+            let tree_slots = (sparse_nodes as u32).max(program.lcs.len() as u32);
             let per_witness = (program.field_count as u64) * 32
-                + (program.bool_count as u64)
+                + ((program.bool_count as u64 + 7) / 8)
                 + (tree_slots as u64) * 32;
             let budget: u64 = 18u64 * 1024 * 1024 * 1024;
             let mut eff_batch = batch.min((budget / per_witness.max(1)).max(1) as u32);
             if eff_batch > 64 {
                 eff_batch = (eff_batch / 64) * 64;
             }
+            // Verify exact total including 32-bit bool word rounding.
+            loop {
+                let nwords = (eff_batch as u64 + 31) / 32;
+                let need = (program.field_count as u64) * eff_batch as u64 * 32
+                    + (program.bool_count as u64) * nwords * 4
+                    + (tree_slots as u64) * eff_batch as u64 * 32;
+                if need <= budget || eff_batch <= 1 {
+                    break;
+                }
+                let unit = per_witness.max(1);
+                let drop = ((need - budget + unit - 1) / unit).max(1) as u32;
+                eff_batch = eff_batch.saturating_sub(drop).max(1);
+                if eff_batch > 64 {
+                    eff_batch = (eff_batch / 64) * 64;
+                }
+            }
             let empty_hash = crate::merkle_cpu::empty_hash_words();
-            let zero_leaf_hash = crate::merkle_cpu::zero_leaf_hash_words();
+            // Levels 0..=9 zero-subtree hashes (Z0 = zero leaf hash, Zl = parent(Z(l-1) x8)).
+            let zero_subtrees = crate::merkle_cpu::zero_subtree_hashes(9);
             let one_leaf_hash = crate::merkle_cpu::one_leaf_hash_words();
             let worker = create(
                 program.ops.as_ptr(),
@@ -142,7 +167,7 @@ impl GpuWorker {
                 program.padded_leaves,
                 eff_batch,
                 empty_hash.as_ptr(),
-                zero_leaf_hash.as_ptr(),
+                zero_subtrees.as_ptr(),
                 one_leaf_hash.as_ptr(),
             );
             let last_error_str = unsafe {
@@ -209,9 +234,10 @@ impl GpuWorker {
             );
         }
         let n_usize = n as usize;
+        let nwords = (n_usize + 31) / 32;
         let nb = self.public_bool_count as usize;
         let nf = self.public_field_count as usize;
-        let mut bools = vec![0u8; nb * n_usize];
+        let mut bools = vec![0u32; nb * nwords];
         let mut fields = vec![0u64; nf * n_usize * 4];
         for leaf in 0..nl {
             let desc = *self
@@ -230,8 +256,15 @@ impl GpuWorker {
                         public_normal[leaf]
                     )
                 })?;
-                for w in 0..n_usize {
-                    bools[slot * n_usize + w] = b;
+                if b != 0 {
+                    let full_words = n_usize / 32;
+                    for g in 0..full_words {
+                        bools[slot * nwords + g] = u32::MAX;
+                    }
+                    let rem = n_usize % 32;
+                    if rem != 0 {
+                        bools[slot * nwords + full_words] = (1u32 << rem) - 1;
+                    }
                 }
             } else {
                 let slot = desc as usize;
@@ -297,7 +330,8 @@ impl GpuWorker {
             return Err(anyhow!("invalid batch n={} max={}", n, self.batch));
         }
         let n_usize = n as usize;
-        let need_bools = self.public_bool_count as usize * n_usize;
+        let bool_nwords = (n_usize + 31) / 32;
+        let need_bools = self.public_bool_count as usize * bool_nwords;
         let need_fields = self.public_field_count as usize * n_usize * 4;
         if pub_leaves.bools.len() < need_bools {
             return Err(anyhow!(

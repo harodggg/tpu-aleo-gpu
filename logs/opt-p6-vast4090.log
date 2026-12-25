@@ -1,0 +1,23 @@
+===BENCH 4096
+[2m2026-12-25T22:50:05.579513Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m bench: ops=15741 terms=21031 lcs=3127 raw_leaves=31125 field_leaves=2971 bool_leaves=28154 batch=4096 iters=3
+[2m2026-12-25T22:50:05.889804Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=12288 elapsed=0.107s rate=115355.31 proof/s
+===BENCH 16384
+[2m2026-12-25T22:50:06.879755Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m bench: ops=15741 terms=21031 lcs=3127 raw_leaves=31125 field_leaves=2971 bool_leaves=28154 batch=16384 iters=3
+[2m2026-12-25T22:50:07.277920Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=49152 elapsed=0.202s rate=243117.99 proof/s
+===BENCH 65536
+[2m2026-12-25T22:50:08.294195Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m bench: ops=15741 terms=21031 lcs=3127 raw_leaves=31125 field_leaves=2971 bool_leaves=28154 batch=65536 iters=3
+[2m2026-12-25T22:50:09.282541Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=196608 elapsed=0.634s rate=310052.13 proof/s
+===PROFILE65536
+[2m2026-12-25T22:50:11.122730Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=131072 elapsed=0.426s rate=307920.17 proof/s
+[2m2026-12-25T22:50:11.122743Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE h2d avg_ms=0.971
+[2m2026-12-25T22:50:11.122751Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=40.070
+[2m2026-12-25T22:50:11.122752Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE materialize avg_ms=0.001
+[2m2026-12-25T22:50:11.122753Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE bottom_hash avg_ms=155.637
+[2m2026-12-25T22:50:11.122755Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE parent_hash avg_ms=15.976
+[2m2026-12-25T22:50:11.122756Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE finalize avg_ms=0.118
+[2m2026-12-25T22:50:11.122757Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=212.774
+===BHP
+[2m2026-12-25T22:50:13.134113Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch: ops=31351 vars=31851 untraced_private=0
+[2m2026-12-25T22:50:13.247578Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch: compiled ops=15566 terms=22373 raw_leaves=31852 padded=32768
+[2m2026-12-25T22:50:13.722290Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch result: leaves_checked=31852 mismatches=0 gpu_target=1 cpu_target=1 snarkvm_target=1 stock_target=1 target_match=true
+[2m2026-12-25T22:50:13.722304Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m VERIFY EPOCH OK: all leaves bit-exact + proof_target matches CPU

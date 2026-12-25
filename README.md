@@ -285,6 +285,54 @@ witness 41.3 ms (17%), parent_hash 17.8 ms (7.5%), H2D 5.7 ms, total_event 237.8
 `bottom_hash` and `parent_hash` both improved ~2x. Remaining work: witness latency at
 small batch (P4 residual) and further hash/stream/host overlap (P6).
 
+## Optimization M6 (P6 sparse Merkle + bit-packed bools + host prefetch overlap)
+
+Implemented:
+
+- **Padding-aware sparse Merkle tree**:
+  - host precomputes `Z_l` for levels `0..=9` (`Z_0 = SHA3(0^32)`,
+    `Z_l = parent(Z_{l-1} x 8)`), passed into CUDA as `ZERO_SUBTREE[10][4]`;
+  - tree stores only `ceil(raw_leaves / 8^l)` nodes per level; all-padding subtrees
+    are read from the per-level constants instead of being hashed;
+  - current large epoch (62,267 raw leaves / 262,144 padded leaves) drops from
+    37,449 full-tree internal nodes to **8,327** compact nodes (4.5x fewer internal
+    nodes, ~3.5x fewer SHA3 permutations/witness);
+  - per-witness tree storage drops from ~1.36MB to ~0.42MB (with byte bools) and to
+    ~0.38MB with bit-packed bools, raising adaptive batch from 14,208 to **48,640**
+    under the 18GiB cap.
+- **Bit-packed bool leaves**:
+  - bool leaves stored as 32-witness bitsets (`uint32_t` per leaf/warp group);
+  - witness reads are broadcast word loads + bit extract; writes use warp ballot
+    (`__ballot_sync`) so each warp writes one 4B word per bool leaf;
+  - public host packing produces the same bitset layout (parallel threads own
+    disjoint 32-witness word columns);
+  - bool leaf storage drops from 55,055 B/witness to ~6.9 KB/witness on large epochs.
+- **Host pack / GPU overlap**:
+  - mining loop packs the next batch on CPU in a scoped thread while the GPU runs
+    the current batch; prefetched buffers are keyed by `(epoch_hash, generation,
+    start_counter)` and discarded on job/epoch change;
+  - `pack_ms` is now hidden (`0.0` on prefetched batches in live logs).
+- ptxas (`logs/ptxas-p6.log`): all kernels 0 spills; bottom_hash 139 regs,
+  parent_hash 115 regs, witness 88 regs; bottom/parent 0 stack.
+
+Real RTX 4090 results (`logs/opt-p6-vast4090.log`, `logs/verify-trace-p6.log`,
+`logs/verify-epoch-p6.log`, `logs/live-miner-p6.log`):
+
+| Test | M5 | M6 | vs M5 |
+| --- | ---: | ---: | ---: |
+| verify-trace batch 1 / 64 / 4096 | 0 mismatch | **0 mismatch** (30,624 leaves) | — |
+| verify-epoch current large epoch (62,267 leaves) | 0 mismatch | **0 mismatch** (targets all 5) | — |
+| verify-epoch BHP epoch (31,852 leaves) | 0 mismatch | **0 mismatch** (targets all 1) | — |
+| bench batch 4096 | 113,481.21 proof/s | **115,355.31 proof/s** | 1.02x |
+| bench batch 16384 | 227,412.49 proof/s | **243,117.99 proof/s** | 1.07x |
+| bench batch 65536 (small trace) | 275,629.03 proof/s | **310,052.13 proof/s** | 1.12x |
+| live large epoch (62,267 leaves, batch 48,640) | ~46.9k proof/s* | **~179.9k proof/s** | ~3.8x |
+
+`*` previous live large epoch had 58,267 leaves and batch 14,208; current live epoch is
+larger (62,267 leaves) yet now adaptive batch is 48,640 and pack is overlapped. Live
+F2Pool share log (`logs/live-miner-p6.log`): `SHARE ACCEPTED` ids 10, 11, 12 with
+`rejected=0`, sustained ~180k proof/s on the large epoch.
+
 ## First-version vast.ai RTX 4090 results (logs in `logs/`)
 
 All tests ran on a vast.ai RTX 4090 24GB (CUDA 12.4, driver 580.126.20).
@@ -324,8 +372,9 @@ Notes:
   run relayed the container's TLS connection through a local TCP relay via an SSH reverse
   tunnel; protocol/TLS still terminated end-to-end between the GPU host and F2Pool.
   For production, use a host/IP with direct F2Pool access or a stable proxy.
-- Default `--batch 4096` is safe (after M2 only ~1.04GiB VRAM) and reaches 113.5k proof/s
-  after P5; `--batch 65536` uses ~16.66GiB VRAM and reaches 275.6k proof/s on RTX 4090.
+- Default `--batch 4096` is safe and reaches 115.4k proof/s after M6; small-trace
+  benchmark at `--batch 65536` reaches 310.1k proof/s; live large epochs reach ~180k
+  proof/s with sparse tree + bit-packed bools + host pack overlap.
 - `bench-trace --profile` prints per-phase CUDA event timings (H2D / witness / bottom_hash
   / parent_hash / finalize / total).
 - First version targets only RTX 4090 (`-arch=sm_89`).

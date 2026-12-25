@@ -597,28 +597,35 @@ pub fn public_leaves_for_counter(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_batch_public_leaves(
-    ctx: &EpochContext,
+    program: &EpochProgram<Network>,
+    public_leaf_desc: &[u32],
+    public_len: u32,
+    public_bool_count: u32,
+    public_field_count: u32,
     epoch_hash: BlockHash,
     pool_address: Address<Network>,
     counters: &[u64],
 ) -> Result<PackedPublicLeaves> {
     let n = counters.len();
-    let nl = ctx.public_len as usize;
-    let nb = ctx.public_bool_count as usize;
-    let nf = ctx.public_field_count as usize;
-    let mut bools = vec![0u8; nb * n];
+    let nwords = (n + 31) / 32;
+    let nl = public_len as usize;
+    let nb = public_bool_count as usize;
+    let nf = public_field_count as usize;
+    let mut bools = vec![0u32; nb * nwords];
     let mut fields = vec![0u64; nf * n * 4];
     let r_limbs = bigint_to_limbs(&crate::trace::r_big());
     let zero = [0u64; 4];
     let one = [1u64, 0, 0, 0];
-    // Parallelize across CPU cores; each worker writes disjoint witness columns.
-    let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(24).min(n);
-    let chunk = (n + threads - 1) / threads.max(1);
+    // Parallelize across CPU cores; each worker owns whole 32-witness bool words so
+    // it can build bit-packed bool columns locally and publish disjoint word ranges.
+    let raw_threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(24).min(n).max(1);
+    let chunk_words = ((n + raw_threads - 1) / raw_threads + 31) / 32;
+    let chunk = chunk_words * 32;
+    let threads = (n + chunk - 1) / chunk;
     let bools_ptr = bools.as_mut_ptr() as usize;
     let fields_ptr = fields.as_mut_ptr() as usize;
-    let program = &ctx.program;
-    let public_leaf_desc = &ctx.public_leaf_desc;
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::new();
         for t in 0..threads {
@@ -629,11 +636,16 @@ fn pack_batch_public_leaves(
             }
             let counters = &counters[start..end];
             let r_limbs = r_limbs;
+            let word0 = start / 32;
+            let local_nwords = (end - start + 31) / 32;
             handles.push(scope.spawn(move || -> Result<()> {
-                let bptr = bools_ptr as *mut u8;
                 let fptr = fields_ptr as *mut u64;
+                let mut local_bools = vec![0u32; nb * local_nwords];
                 for (idx, &counter) in counters.iter().enumerate() {
                     let w = start + idx;
+                    let lw = idx;
+                    let lword = lw >> 5;
+                    let bit = 1u32 << (lw & 31);
                     let normal = public_leaves_for_counter(program, epoch_hash, pool_address, counter)?;
                     if normal.len() != nl {
                         bail!("public leaves len {} != {}", normal.len(), nl);
@@ -654,8 +666,8 @@ fn pack_batch_public_leaves(
                                     normal[leaf]
                                 )
                             })?;
-                            unsafe {
-                                *bptr.add(slot * n + w) = b;
+                            if b != 0 {
+                                local_bools[slot * local_nwords + lword] |= bit;
                             }
                         } else {
                             let slot = desc as usize;
@@ -673,6 +685,15 @@ fn pack_batch_public_leaves(
                             unsafe {
                                 std::ptr::copy_nonoverlapping(m.as_ptr(), fptr.add(off), 4);
                             }
+                        }
+                    }
+                }
+                let bptr = bools_ptr as *mut u32;
+                for slot in 0..nb {
+                    for k in 0..local_nwords {
+                        unsafe {
+                            *bptr.add(slot * nwords + word0 + k) =
+                                local_bools[slot * local_nwords + k];
                         }
                     }
                 }
@@ -1136,7 +1157,15 @@ fn mining_loop(
     batch: u32,
     trace_file: Option<PathBuf>,
 ) -> Result<()> {
+    struct PrefetchedBatch {
+        epoch_hash: BlockHash,
+        generation: u64,
+        start_counter: u64,
+        counters: Vec<u64>,
+        pub_leaves: PackedPublicLeaves,
+    }
     let mut cached: Option<(BlockHash, EpochContext)> = None;
+    let mut prefetched: Option<PrefetchedBatch> = None;
     let mut last_generation = 0u64;
     let mut counter: u64 = 0;
     let mut next_req_id: u64 = 10;
@@ -1185,6 +1214,7 @@ fn mining_loop(
             // Release the previous epoch's GPU buffers before allocating the new ones
             // (batch=8192 uses most of the 24GB VRAM on a 4090).
             cached = None;
+            prefetched = None;
             let ctx = build_epoch_context(
                 job.epoch_hash,
                 job.pool_address,
@@ -1195,13 +1225,73 @@ fn mining_loop(
         }
         let ctx = &cached.as_ref().unwrap().1;
         let cur_batch = ctx.worker.batch;
-        let n_counters: Vec<u64> = (0..cur_batch as u64).map(|i| counter.wrapping_add(i)).collect();
-        let t_pack = Instant::now();
-        let pub_buf = pack_batch_public_leaves(ctx, job.epoch_hash, job.pool_address, &n_counters)?;
-        let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+        let prefetch_valid = prefetched.as_ref().map_or(false, |p| {
+            p.epoch_hash == job.epoch_hash
+                && p.generation == job.generation
+                && p.start_counter == counter
+                && p.counters.len() == cur_batch as usize
+        });
+        let (pub_buf, n_counters, pack_ms) = if prefetch_valid {
+            let p = prefetched.take().unwrap();
+            (p.pub_leaves, p.counters, 0.0)
+        } else {
+            prefetched = None;
+            let counters: Vec<u64> = (0..cur_batch as u64).map(|i| counter.wrapping_add(i)).collect();
+            let t_pack = Instant::now();
+            let buf = pack_batch_public_leaves(
+                &ctx.program,
+                &ctx.public_leaf_desc,
+                ctx.public_len,
+                ctx.public_bool_count,
+                ctx.public_field_count,
+                job.epoch_hash,
+                job.pool_address,
+                &counters,
+            )?;
+            let ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+            (buf, counters, ms)
+        };
+        // Pack the next batch on CPU while the GPU runs the current batch.
+        let next_start = counter.wrapping_add(cur_batch as u64);
+        let mut next_counters: Vec<u64> = (0..cur_batch as u64).map(|i| next_start.wrapping_add(i)).collect();
+        let program_ref = &ctx.program;
+        let desc_ref = &ctx.public_leaf_desc;
+        let public_len = ctx.public_len;
+        let public_bool_count = ctx.public_bool_count;
+        let public_field_count = ctx.public_field_count;
+        let epoch_hash = job.epoch_hash;
+        let pool_address = job.pool_address;
+        let worker_ref = &ctx.worker;
         let t_run = Instant::now();
-        let res = ctx.worker.run(&pub_buf, &n_counters, target, job.generation as u32, false)?;
+        let (res, next_counters_ret, next_pub) = std::thread::scope(|scope| -> Result<_> {
+            let handle = scope.spawn(move || -> Result<(Vec<u64>, PackedPublicLeaves)> {
+                let packed = pack_batch_public_leaves(
+                    program_ref,
+                    desc_ref,
+                    public_len,
+                    public_bool_count,
+                    public_field_count,
+                    epoch_hash,
+                    pool_address,
+                    &next_counters,
+                )?;
+                Ok((next_counters, packed))
+            });
+            let res = worker_ref.run(&pub_buf, &n_counters, target, job.generation as u32, false)?;
+            let (next_counters_ret, next_pub) = match handle.join() {
+                Ok(r) => r?,
+                Err(_) => bail!("pack thread panicked"),
+            };
+            Ok((res, next_counters_ret, next_pub))
+        })?;
         let gpu_ms = t_run.elapsed().as_secs_f64() * 1000.0;
+        prefetched = Some(PrefetchedBatch {
+            epoch_hash: job.epoch_hash,
+            generation: job.generation,
+            start_counter: next_start,
+            counters: next_counters_ret,
+            pub_leaves: next_pub,
+        });
         attempts_since_report += cur_batch as u64;
         global.attempts.fetch_add(cur_batch as u64, Ordering::Relaxed);
 
