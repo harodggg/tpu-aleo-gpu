@@ -1,0 +1,67 @@
+[package]
+name = "aleo-gpu-prover"
+version = "0.1.0"
+edition = "2021"
+description = "GPU Aleo PoSW prover (F2Pool, CUDA witness + Merkle + target)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "aleo-gpu-prover"
+path = "src/main.rs"
+
+[features]
+default = ["full"]
+full = [
+  "dep:snarkvm-ledger-puzzle",
+  "dep:snarkvm-ledger-puzzle-epoch",
+  "dep:snarkvm-console-network",
+  "dep:snarkvm-console-account",
+  "dep:snarkvm-console-types",
+  "dep:snarkvm-console-program",
+  "dep:snarkvm-circuit-network",
+  "dep:snarkvm-circuit-environment",
+  "dep:snarkvm-circuit-types",
+  "dep:rand_chacha",
+  "dep:tokio",
+  "dep:native-tls",
+  "dep:tokio-native-tls",
+]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tiny-keccak = { version = "2", features = ["sha3"] }
+libloading = "0.8"
+num-bigint = "0.4"
+num-traits = "0.2"
+
+# Full host (snarkVM epoch trace capture + F2Pool protocol), enabled by default.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"], optional = true }
+native-tls = { version = "0.2", optional = true }
+tokio-native-tls = { version = "0.3", optional = true }
+rand_chacha = { version = "0.10", optional = true }
+snarkvm-ledger-puzzle = { version = "5.1.0", optional = true }
+snarkvm-ledger-puzzle-epoch = { version = "5.1.0", optional = true }
+snarkvm-console-network = { version = "5.1.0", optional = true }
+snarkvm-console-account = { version = "5.1.0", optional = true }
+snarkvm-console-types = { version = "5.1.0", optional = true }
+snarkvm-console-program = { version = "5.1.0", optional = true }
+snarkvm-circuit-network = { version = "5.1.0", optional = true }
+snarkvm-circuit-environment = { version = "5.1.0", optional = true }
+snarkvm-circuit-types = { version = "5.1.0", optional = true }
+
+[patch.crates-io]
+snarkvm-circuit-environment = { path = "patches/snarkvm-circuit-environment" }
+snarkvm-circuit-types-field = { path = "patches/snarkvm-circuit-types-field" }
+snarkvm-circuit-types-boolean = { path = "patches/snarkvm-circuit-types-boolean" }
+snarkvm-circuit-network = { path = "patches/snarkvm-circuit-network" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

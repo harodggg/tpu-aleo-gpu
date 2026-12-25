@@ -1,0 +1,31 @@
+[2m2026-12-25T16:44:03.772354Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m connecting pool stratum+ssl://aleo.f2pool.com:14420 (TLS) worker=harodggg.gpu (GPU miner: CUDA witness + on-GPU Merkle/target compare)
+[2m2026-12-25T16:44:05.774667Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m subscribed: dialect=f2pool session_id=Some("6369") protocol_version=Some(2)
+[2m2026-12-25T16:44:06.384127Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m authorized worker=harodggg.gpu dialect=F2Pool
+[2m2026-12-25T16:44:06.384182Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m worker=harodggg.gpu F2Pool session established protocol_version=Some(2) session_seed=e4b65e9a223a8c9b
+[2m2026-12-25T16:44:06.384685Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU mining thread started worker=harodggg.gpu batch=4096
+[2m2026-12-25T16:44:06.384897Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m mining.notify dialect=F2Pool job=TegRnEZAu6 epoch=Some(70410) generation=1 target=8388608 clean_jobs=true pool_address=aleo14mufylrtkxmuqalxu35a6jmdlfwvw7kx97w2frwj2x246wdayvysuehceg epoch_hash=12beefdc7978307054ccb332824f6f9009a478baea0894f342a3f78dae9f4e08
+[2m2026-12-25T16:44:06.384931Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU worker=harodggg.gpu new job=TegRnEZAu6 generation=1 target=8388608 counter_start=4454467002663235726
+[2m2026-12-25T16:44:06.384941Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU worker=harodggg.gpu loading epoch hash=12beefdc7978307054ccb332824f6f9009a478baea0894f342a3f78dae9f4e08 (trace capture/compile may take a moment)
+[2m2026-12-25T16:44:06.577546Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m captured epoch trace: ops=29959 vars=30459 tape_constraints=0 elapsed_ms=192
+[2m2026-12-25T16:44:09.536334Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m compiled epoch program: ops=29959 terms=1121532 raw_leaves=30460 compile_ms=1179
+[2m2026-12-25T16:44:09.913296Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU worker created batch=4096 epoch_trace_total_ms=3528
+[2m2026-12-25T16:44:11.387652Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=12288 (+12288) rate=2456.0068 attempts/s = 2.4560 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:11.828528Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=17.3 gpu_ms=444.6 rate=3009.7 proof/s job=TegRnEZAu6
+[2m2026-12-25T16:44:16.389138Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=53248 (+40960) rate=8189.5209 attempts/s = 8.1895 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:16.965842Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=19.1 gpu_ms=438.8 rate=8770.5 proof/s job=TegRnEZAu6
+[2m2026-12-25T16:44:21.389528Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=98304 (+45056) rate=9010.4910 attempts/s = 9.0105 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:22.118440Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=20.3 gpu_ms=443.2 rate=8744.5 proof/s job=TegRnEZAu6
+[2m2026-12-25T16:44:26.390491Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=143360 (+45056) rate=9009.5577 attempts/s = 9.0096 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:27.305688Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=20.0 gpu_ms=443.6 rate=8686.1 proof/s job=TegRnEZAu6
+[2m2026-12-25T16:44:31.391901Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=184320 (+40960) rate=8189.6049 attempts/s = 8.1896 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:32.492644Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=17.1 gpu_ms=438.5 rate=8686.6 proof/s job=TegRnEZAu6
+[2m2026-12-25T16:44:36.393279Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=229376 (+45056) rate=9008.7124 attempts/s = 9.0087 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:37.677391Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=19.7 gpu_ms=440.8 rate=8690.2 proof/s job=TegRnEZAu6
+[2m2026-12-25T16:44:41.394656Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=270336 (+40960) rate=8189.7687 attempts/s = 8.1898 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:42.853364Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=19.8 gpu_ms=440.2 rate=8705.0 proof/s job=TegRnEZAu6
+[2m2026-12-25T16:44:46.396199Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=315392 (+45056) rate=9008.3978 attempts/s = 9.0084 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:48.033682Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=20.0 gpu_ms=440.0 rate=8697.7 proof/s job=TegRnEZAu6
+[2m2026-12-25T16:44:51.397205Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GLOBAL stats worker=harodggg.gpu attempts=360448 (+45056) rate=9009.4007 attempts/s = 9.0094 Kproof/s | shares_found=0 accepted=0 rejected=0 | gpu_batch=4096
+[2m2026-12-25T16:44:53.208394Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m GPU WORKER stats worker=harodggg.gpu batch=4096 pack_ms=17.4 gpu_ms=438.3 rate=8707.2 proof/s job=TegRnEZAu6
+Error: pool closed connection
+RC=1

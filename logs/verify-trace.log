@@ -1,0 +1,8 @@
+[2m2026-12-25T16:27:06.427850Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m parsed trace: ops=30624 padded_leaves=32768 public_vars=501 parse_ms=1011
+[2m2026-12-25T16:27:07.708379Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m compiled program: ops=30624 terms=1224677 raw_leaves=31125 compile_ms=1280
+[2m2026-12-25T16:27:07.732831Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m loaded 30624 expected leaves
+[2m2026-12-25T16:27:07.754985Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m CPU reference proof_target=1 (cpu_merkle_ms=18.42)
+[2m2026-12-25T16:27:08.418668Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m GPU run done: proof_target=1 hits=1 elapsed_ms=323.70
+[2m2026-12-25T16:27:08.434808Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-25T16:27:08.434825Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+VERIFY_RC=0

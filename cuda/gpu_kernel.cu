@@ -1,0 +1,568 @@
+// GPU Aleo PoSW witness + Merkle + target-compare kernel (RTX 4090 / sm_89 first version).
+//
+// Layout conventions:
+//  - Field element: 8 little-endian uint32 limbs (= 32 bytes, matches Rust [u64;4]).
+//  - All leaf values and LC coefficients are kept in Montgomery form (x*R mod p).
+//  - Leaves are leaf-major: leaves[(size_t)leaf * n + witness].
+//  - Merkle tree digests are node-major: tree[((size_t)node * n + witness) * 4 + limb64].
+
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define NL 8
+#define ONE_MONT_INIT {0xfffffff3u, 0x7d1c7fffu, 0x6ffffff2u, 0x7257f50fu, \
+                       0x512c0feeu, 0x16d81575u, 0x2bbb9a9du, 0x0d4bda32u}
+
+struct Fe { uint32_t w[NL]; };
+struct GpuTerm { uint32_t leaf; uint32_t kind; uint64_t c[4]; };
+struct GpuOp {
+    uint32_t kind, out_leaf, imm;
+    uint32_t a_start, a_len, b_start, b_len, c_start, c_len;
+};
+struct GpuHit { uint32_t generation; uint32_t _pad; uint64_t counter; uint64_t proof_target; };
+
+__device__ __constant__ uint32_t MODV[NL] = {
+    0x00000001u, 0x0a118000u, 0xd0000001u, 0x59aa76feu,
+    0x5c37b001u, 0x60b44d1eu, 0x9a2ca556u, 0x12ab655eu
+};
+
+__device__ __forceinline__ Fe fe_zero() { Fe r; for (int i=0;i<NL;i++) r.w[i]=0; return r; }
+__device__ __forceinline__ Fe fe_one_normal() { Fe r = fe_zero(); r.w[0]=1; return r; }
+__device__ __forceinline__ Fe fe_one_mont() { Fe r = ONE_MONT_INIT; return r; }
+
+__device__ __forceinline__ bool fe_is_zero(const Fe& a) {
+    uint32_t x = 0;
+    for (int i=0;i<NL;i++) x |= a.w[i];
+    return x == 0;
+}
+__device__ __forceinline__ bool fe_eq(const Fe& a, const Fe& b) {
+    uint32_t x = 0;
+    for (int i=0;i<NL;i++) x |= (a.w[i] ^ b.w[i]);
+    return x == 0;
+}
+__device__ __forceinline__ bool fe_ge_p(const Fe& a) {
+    for (int i=NL-1;i>=0;i--) {
+        if (a.w[i] != MODV[i]) return a.w[i] > MODV[i];
+    }
+    return true;
+}
+__device__ __forceinline__ Fe fe_sub_p(const Fe& a) {
+    Fe r; int64_t borrow = 0;
+    for (int i=0;i<NL;i++) {
+        int64_t d = (int64_t)a.w[i] - (int64_t)MODV[i] - borrow;
+        if (d < 0) { d += ((int64_t)1 << 32); borrow = 1; } else borrow = 0;
+        r.w[i] = (uint32_t)d;
+    }
+    return r;
+}
+__device__ __forceinline__ Fe fe_add(const Fe& a, const Fe& b) {
+    Fe r; uint64_t carry = 0;
+    for (int i=0;i<NL;i++) {
+        uint64_t s = (uint64_t)a.w[i] + (uint64_t)b.w[i] + carry;
+        r.w[i] = (uint32_t)s; carry = s >> 32;
+    }
+    if (carry || fe_ge_p(r)) r = fe_sub_p(r);
+    return r;
+}
+__device__ __forceinline__ Fe fe_sub(const Fe& a, const Fe& b) {
+    Fe r; int64_t borrow = 0;
+    for (int i=0;i<NL;i++) {
+        int64_t d = (int64_t)a.w[i] - (int64_t)b.w[i] - borrow;
+        if (d < 0) { d += ((int64_t)1 << 32); borrow = 1; } else borrow = 0;
+        r.w[i] = (uint32_t)d;
+    }
+    if (borrow) {
+        uint64_t carry = 0;
+        for (int i=0;i<NL;i++) {
+            uint64_t s = (uint64_t)r.w[i] + (uint64_t)MODV[i] + carry;
+            r.w[i] = (uint32_t)s; carry = s >> 32;
+        }
+    }
+    return r;
+}
+// CIOS Montgomery multiplication: returns a*b*R^-1 mod p.
+__device__ __forceinline__ Fe mont_mul(const Fe& a, const Fe& b) {
+    uint32_t t[10];
+    #pragma unroll
+    for (int i=0;i<10;i++) t[i]=0;
+    #pragma unroll
+    for (int i=0;i<NL;i++) {
+        uint64_t carry = 0;
+        uint32_t bi = b.w[i];
+        #pragma unroll
+        for (int j=0;j<NL;j++) {
+            uint64_t uv = (uint64_t)t[j] + (uint64_t)a.w[j] * bi + carry;
+            t[j] = (uint32_t)uv;
+            carry = uv >> 32;
+        }
+        uint64_t uv8 = (uint64_t)t[8] + carry;
+        t[8] = (uint32_t)uv8;
+        t[9] = (uint32_t)(uv8 >> 32);
+
+        uint32_t m = t[0] * 0xffffffffu; // -p^{-1} mod 2^32, p0 == 1
+        uint64_t uv = (uint64_t)t[0] + (uint64_t)m * MODV[0];
+        carry = uv >> 32;
+        #pragma unroll
+        for (int j=1;j<NL;j++) {
+            uv = (uint64_t)t[j] + (uint64_t)m * MODV[j] + carry;
+            t[j-1] = (uint32_t)uv;
+            carry = uv >> 32;
+        }
+        uv = (uint64_t)t[8] + carry;
+        t[7] = (uint32_t)uv;
+        t[8] = t[9] + (uint32_t)(uv >> 32);
+        t[9] = 0;
+    }
+    Fe r;
+    #pragma unroll
+    for (int i=0;i<NL;i++) r.w[i]=t[i];
+    if (t[8] || fe_ge_p(r)) {
+        // subtract p from 9-limb result (t[8] is 0 or 1)
+        int64_t borrow = 0;
+        for (int i=0;i<NL;i++) {
+            int64_t d = (int64_t)t[i] - (int64_t)MODV[i] - borrow;
+            if (d < 0) { d += ((int64_t)1 << 32); borrow = 1; } else borrow = 0;
+            r.w[i] = (uint32_t)d;
+        }
+    }
+    return r;
+}
+
+__device__ __forceinline__ Fe from_mont(const Fe& a) {
+    return mont_mul(a, fe_one_normal());
+}
+
+// Fermat inversion in Montgomery domain: a^(p-2) (caller ensures a != 0).
+__device__ Fe fe_inv_mont(const Fe& a) {
+    Fe res = fe_one_mont();
+    Fe base = a;
+    uint32_t exp[NL];
+    for (int i=0;i<NL;i++) exp[i]=MODV[i];
+    exp[0] = 0xffffffffu; // p0-2 = -1 -> 0xffffffff with borrow from limb1
+    exp[1] = 0x0a117fffu;
+    for (int bit=252; bit>=0; bit--) {
+        res = mont_mul(res, res);
+        if ((exp[bit >> 5] >> (bit & 31)) & 1u) {
+            res = mont_mul(res, base);
+        }
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// Keccak-f[1600] / SHA3-256
+// ---------------------------------------------------------------------------
+__device__ __constant__ uint64_t KECCAK_RC[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+    0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+    0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL
+};
+__device__ __constant__ int RHO[25] = {
+    0, 1, 62, 28, 27,
+    36, 44, 6, 55, 20,
+    3, 10, 43, 25, 39,
+    41, 45, 15, 21, 8,
+    18, 2, 61, 56, 14
+};
+
+__device__ __forceinline__ uint64_t rotl64(uint64_t v, int n) {
+    return n == 0 ? v : ((v << n) | (v >> (64 - n)));
+}
+
+__device__ __forceinline__ void keccak_f(uint64_t st[25]) {
+    for (int rnd=0; rnd<24; rnd++) {
+        uint64_t C[5], D[5];
+        #pragma unroll
+        for (int x=0;x<5;x++) C[x] = st[x] ^ st[x+5] ^ st[x+10] ^ st[x+15] ^ st[x+20];
+        #pragma unroll
+        for (int x=0;x<5;x++) D[x] = C[(x+4)%5] ^ rotl64(C[(x+1)%5], 1);
+        #pragma unroll
+        for (int x=0;x<5;x++)
+            #pragma unroll
+            for (int y=0;y<5;y++) st[x + 5*y] ^= D[x];
+
+        uint64_t B[25];
+        #pragma unroll
+        for (int x=0;x<5;x++) {
+            #pragma unroll
+            for (int y=0;y<5;y++) {
+                int idx = x + 5*y;
+                int nx = y;
+                int ny = (2*x + 3*y) % 5;
+                B[nx + 5*ny] = rotl64(st[idx], RHO[idx]);
+            }
+        }
+        #pragma unroll
+        for (int x=0;x<5;x++) {
+            #pragma unroll
+            for (int y=0;y<5;y++) {
+                st[x + 5*y] = B[x + 5*y] ^ ((~B[(x+1)%5 + 5*y]) & B[(x+2)%5 + 5*y]);
+            }
+        }
+        st[0] ^= KECCAK_RC[rnd];
+    }
+}
+
+__device__ __forceinline__ uint64_t load64_le(const uint8_t* p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+__device__ __forceinline__ void store64_le(uint8_t* p, uint64_t v) {
+    memcpy(p, &v, 8);
+}
+
+__device__ void sha3_256(const uint8_t* data, int len, uint32_t out_words[8]) {
+    uint64_t st[25];
+    #pragma unroll
+    for (int i=0;i<25;i++) st[i]=0;
+    const int rate = 136;
+    int pos = 0;
+    while (len - pos >= rate) {
+        for (int i=0;i<17;i++) st[i] ^= load64_le(data + pos + 8*i);
+        keccak_f(st);
+        pos += rate;
+    }
+    uint8_t block[136];
+    memset(block, 0, 136);
+    int rem = len - pos;
+    if (rem > 0) memcpy(block, data + pos, rem);
+    block[rem] ^= 0x06;
+    block[135] ^= 0x80;
+    for (int i=0;i<17;i++) st[i] ^= load64_le(block + 8*i);
+    keccak_f(st);
+    // squeeze 32 bytes = 4 lanes little endian
+    for (int i=0;i<4;i++) {
+        uint64_t v = st[i];
+        out_words[2*i] = (uint32_t)v;
+        out_words[2*i+1] = (uint32_t)(v >> 32);
+    }
+}
+
+__device__ __forceinline__ void digest_to_preimage_leaf(const Fe& normal, uint8_t out[32]) {
+    const uint8_t* in = (const uint8_t*)&normal;
+    uint8_t carry = 0;
+    for (int i=0;i<32;i++) {
+        uint8_t b = in[i];
+        out[i] = (uint8_t)((b << 1) | carry);
+        carry = (uint8_t)(b >> 7);
+    }
+}
+
+__device__ __forceinline__ void fill_path_preimage(const uint32_t words[8][8], uint8_t out[257]) {
+    memset(out, 0, 257);
+    out[0] = 1;
+    int idx = 0;
+    for (int c=0;c<8;c++) {
+        const uint8_t* child = (const uint8_t*)words[c];
+        for (int b=0;b<32;b++) {
+            uint8_t x = child[b];
+            out[idx] |= (uint8_t)(x << 1);
+            out[idx+1] |= (uint8_t)(x >> 7);
+            idx++;
+        }
+    }
+}
+
+__device__ __forceinline__ Fe lc_eval(const GpuTerm* terms, uint32_t start, uint32_t len,
+                                      const Fe* leaves, uint32_t n, uint32_t w) {
+    Fe acc = fe_zero();
+    for (uint32_t i=0;i<len;i++) {
+        GpuTerm t = terms[start + i];
+        Fe v = leaves[(size_t)t.leaf * n + w];
+        if (t.kind == 0) {
+            acc = fe_add(acc, v);
+        } else if (t.kind == 1) {
+            acc = fe_sub(acc, v);
+        } else {
+            Fe coeff;
+            memcpy(&coeff, t.c, sizeof(coeff));
+            Fe prod = mont_mul(v, coeff);
+            acc = fe_add(acc, prod);
+        }
+    }
+    return acc;
+}
+
+__global__ void witness_kernel(const GpuOp* ops, uint32_t nops, const GpuTerm* terms,
+                               Fe* leaves, uint32_t n) {
+    uint32_t w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= n) return;
+    for (uint32_t i=0;i<nops;i++) {
+        GpuOp op = ops[i];
+        Fe out;
+        if (op.kind == 0) { // mul
+            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
+            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            out = mont_mul(a, b);
+        } else if (op.kind == 1) { // inv / field_inv_or_one
+            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
+            out = fe_is_zero(a) ? fe_one_mont() : fe_inv_mont(a);
+        } else if (op.kind == 2) { // ternary / bool_ternary
+            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
+            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            Fe c = lc_eval(terms, op.c_start, op.c_len, leaves, n, w);
+            out = fe_is_zero(a) ? c : b;
+        } else if (op.kind == 3 || op.kind == 4 || op.kind == 5 || op.kind == 8 || op.kind == 9) {
+            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
+            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            bool ba = !fe_is_zero(a);
+            bool bb = !fe_is_zero(b);
+            bool res;
+            if (op.kind == 3) res = ba && bb;
+            else if (op.kind == 4) res = ba || bb;
+            else if (op.kind == 5) res = ba != bb;
+            else if (op.kind == 8) res = !(ba && bb);
+            else res = !(ba || bb);
+            out = res ? fe_one_mont() : fe_zero();
+        } else if (op.kind == 6) { // field_neq
+            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
+            Fe b = lc_eval(terms, op.b_start, op.b_len, leaves, n, w);
+            out = fe_eq(a, b) ? fe_zero() : fe_one_mont();
+        } else if (op.kind == 7) { // field_to_bit
+            Fe a = lc_eval(terms, op.a_start, op.a_len, leaves, n, w);
+            Fe normal = from_mont(a);
+            uint32_t bit = (normal.w[op.imm >> 5] >> (op.imm & 31)) & 1u;
+            out = bit ? fe_one_mont() : fe_zero();
+        } else {
+            out = fe_zero();
+        }
+        leaves[(size_t)op.out_leaf * n + w] = out;
+    }
+}
+
+__global__ void leaf_hash_kernel(const Fe* leaves, uint64_t* tree, uint32_t n,
+                                 uint32_t raw_leaves, uint32_t num_nodes, uint32_t max_leaves) {
+    size_t total = (size_t)max_leaves * (size_t)n;
+    for (size_t task = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         task < total;
+         task += (size_t)gridDim.x * blockDim.x) {
+        uint32_t leaf = (uint32_t)(task / n);
+        uint32_t w = (uint32_t)(task % n);
+        uint8_t pre[32];
+        if (leaf < raw_leaves) {
+            Fe v = leaves[(size_t)leaf * n + w];
+            Fe normal = from_mont(v);
+            digest_to_preimage_leaf(normal, pre);
+        } else {
+            memset(pre, 0, 32);
+        }
+        uint32_t dig[8];
+        sha3_256(pre, 32, dig);
+        uint64_t* out = tree + ((size_t)(num_nodes + leaf) * n + w) * 4;
+        memcpy(out, dig, 32);
+    }
+}
+
+__global__ void parent_hash_kernel(uint64_t* tree, uint32_t n, uint32_t start, uint32_t count) {
+    size_t total = (size_t)count * (size_t)n;
+    for (size_t task = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         task < total;
+         task += (size_t)gridDim.x * blockDim.x) {
+        uint32_t p = start + (uint32_t)(task / n);
+        uint32_t w = (uint32_t)(task % n);
+        uint32_t words[8][8];
+        uint32_t first_child = p * 8u + 1u;
+        for (int j=0;j<8;j++) {
+            const uint64_t* child = tree + ((size_t)(first_child + j) * n + w) * 4;
+            memcpy(words[j], child, 32);
+        }
+        uint8_t pre[257];
+        fill_path_preimage(words, pre);
+        uint32_t dig[8];
+        sha3_256(pre, 257, dig);
+        uint64_t* out = tree + ((size_t)p * n + w) * 4;
+        memcpy(out, dig, 32);
+    }
+}
+
+__constant__ uint32_t EMPTY_HASH[8];
+
+__global__ void finalize_kernel(uint64_t* tree, const uint64_t* counters, uint32_t n,
+                                uint64_t target, uint32_t generation,
+                                uint64_t* out_proof_targets, uint32_t* hit_count,
+                                GpuHit* hits, uint32_t padding_depth) {
+    uint32_t w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= n) return;
+    uint32_t root_words[8];
+    memcpy(root_words, tree + ((size_t)0 * n + w) * 4, 32);
+    for (uint32_t d=0; d<padding_depth; d++) {
+        uint32_t words[8][8];
+        memcpy(words[0], root_words, 32);
+        for (int j=1;j<8;j++) memcpy(words[j], EMPTY_HASH, 32);
+        uint8_t pre[257];
+        fill_path_preimage(words, pre);
+        uint32_t dig[8];
+        sha3_256(pre, 257, dig);
+        memcpy(root_words, dig, 32);
+    }
+    const uint8_t* rb = (const uint8_t*)root_words;
+    uint64_t value = 0;
+    for (int i=0;i<64;i++) {
+        uint64_t bit = (rb[i / 8] >> (i % 8)) & 1u;
+        value = (value << 1) | bit;
+    }
+    uint64_t proof = (value == 0) ? 0xffffffffffffffffULL : (0xffffffffffffffffULL / value);
+    if (out_proof_targets) out_proof_targets[w] = proof;
+    if (proof >= target) {
+        uint32_t idx = atomicAdd(hit_count, 1u);
+        if (idx < 64u) {
+            hits[idx].generation = generation;
+            hits[idx]._pad = 0;
+            hits[idx].counter = counters[w];
+            hits[idx].proof_target = proof;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-side C API
+// ---------------------------------------------------------------------------
+struct GpuWorkerC {
+    GpuOp* d_ops;
+    GpuTerm* d_terms;
+    Fe* d_leaves;
+    uint64_t* d_tree;
+    uint64_t* d_counters;
+    uint32_t* d_hit_count;
+    GpuHit* d_hits;
+    uint64_t* d_proof_targets;
+    uint32_t nops, nterms, public_len, raw_leaves, padded_leaves, batch;
+    uint32_t max_leaves, num_nodes, tree_size, padding_depth;
+};
+
+static char g_last_error[512] = "ok";
+static void set_err(const char* msg, cudaError_t err) {
+    snprintf(g_last_error, sizeof(g_last_error), "%s: %s", msg, cudaGetErrorString(err));
+}
+extern "C" const char* gpu_last_error() { return g_last_error; }
+
+static uint8_t floor_log8(uint32_t v) {
+    uint64_t cap = 1; uint8_t d = 0;
+    while (cap * 8ull <= v) { cap *= 8ull; d++; }
+    return d;
+}
+
+extern "C" void* gpu_worker_create(const GpuOp* ops, uint32_t nops,
+                                   const GpuTerm* terms, uint32_t nterms,
+                                   uint32_t public_len, uint32_t raw_leaves,
+                                   uint32_t padded_leaves, uint32_t batch,
+                                   const uint32_t* empty_hash) {
+    GpuWorkerC* w = new GpuWorkerC();
+    memset(w, 0, sizeof(*w));
+    w->nops = nops; w->nterms = nterms;
+    w->public_len = public_len; w->raw_leaves = raw_leaves;
+    w->padded_leaves = padded_leaves; w->batch = batch;
+    // padded_leaves is expected to be next_power_of_8 built by the caller.
+    w->max_leaves = padded_leaves;
+    w->num_nodes = (w->max_leaves - 1u) / 7u;
+    w->tree_size = w->max_leaves + w->num_nodes;
+    uint8_t depth = floor_log8(w->tree_size);
+    if (depth > 9) { snprintf(g_last_error, sizeof(g_last_error), "tree depth %u > 9", depth); delete w; return nullptr; }
+    w->padding_depth = 9u - depth;
+    cudaError_t e;
+    e = cudaMalloc(&w->d_ops, (size_t)nops * sizeof(GpuOp));
+    if (e != cudaSuccess) { set_err("cudaMalloc ops", e); delete w; return nullptr; }
+    e = cudaMemcpy(w->d_ops, ops, (size_t)nops * sizeof(GpuOp), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { set_err("copy ops", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_terms, (size_t)nterms * sizeof(GpuTerm));
+    if (e != cudaSuccess) { set_err("cudaMalloc terms", e); delete w; return nullptr; }
+    e = cudaMemcpy(w->d_terms, terms, (size_t)nterms * sizeof(GpuTerm), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { set_err("copy terms", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_leaves, (size_t)raw_leaves * batch * sizeof(Fe));
+    if (e != cudaSuccess) { set_err("cudaMalloc leaves", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_tree, (size_t)w->tree_size * batch * 32);
+    if (e != cudaSuccess) { set_err("cudaMalloc tree", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_counters, (size_t)batch * sizeof(uint64_t));
+    if (e != cudaSuccess) { set_err("cudaMalloc counters", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_hit_count, sizeof(uint32_t));
+    if (e != cudaSuccess) { set_err("cudaMalloc hit_count", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_hits, 64 * sizeof(GpuHit));
+    if (e != cudaSuccess) { set_err("cudaMalloc hits", e); delete w; return nullptr; }
+    e = cudaMalloc(&w->d_proof_targets, (size_t)batch * sizeof(uint64_t));
+    if (e != cudaSuccess) { set_err("cudaMalloc proof_targets", e); delete w; return nullptr; }
+    e = cudaMemcpyToSymbol(EMPTY_HASH, empty_hash, 8 * sizeof(uint32_t));
+    if (e != cudaSuccess) { set_err("copy empty hash", e); delete w; return nullptr; }
+    return w;
+}
+
+extern "C" void gpu_worker_destroy(void* p) {
+    if (!p) return;
+    GpuWorkerC* w = (GpuWorkerC*)p;
+    cudaFree(w->d_ops); cudaFree(w->d_terms); cudaFree(w->d_leaves);
+    cudaFree(w->d_tree); cudaFree(w->d_counters); cudaFree(w->d_hit_count);
+    cudaFree(w->d_hits); cudaFree(w->d_proof_targets);
+    delete w;
+}
+
+extern "C" int gpu_worker_run(void* p, const uint64_t* pub_leaves, const uint64_t* counters,
+                              uint32_t n, uint64_t target, uint32_t generation,
+                              int verify_mode, uint64_t* out_proof_targets,
+                              uint64_t* out_leaves_mont, uint32_t* out_hit_count,
+                              GpuHit* out_hits) {
+    GpuWorkerC* w = (GpuWorkerC*)p;
+    if (n == 0 || n > w->batch) { snprintf(g_last_error, sizeof(g_last_error), "invalid batch"); return 1; }
+    cudaError_t e;
+    e = cudaMemcpy(w->d_leaves, pub_leaves, (size_t)w->public_len * n * 32, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { set_err("copy pub leaves", e); return 2; }
+    e = cudaMemcpy(w->d_counters, counters, (size_t)n * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { set_err("copy counters", e); return 3; }
+    e = cudaMemset(w->d_hit_count, 0, sizeof(uint32_t));
+    if (e != cudaSuccess) { set_err("memset hit_count", e); return 4; }
+
+    uint32_t blocks = (n + 63u) / 64u;
+    witness_kernel<<<blocks, 64>>>(w->d_ops, w->nops, w->d_terms, w->d_leaves, n);
+    e = cudaGetLastError(); if (e != cudaSuccess) { set_err("witness_kernel", e); return 5; }
+
+    if (verify_mode && out_leaves_mont) {
+        e = cudaMemcpy(out_leaves_mont, w->d_leaves, (size_t)w->raw_leaves * n * 32, cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) { set_err("copy leaves back", e); return 6; }
+    }
+
+    // Leaf hashing: grid-stride kernel across all leaves x witnesses.
+    size_t total_tasks = (size_t)w->max_leaves * n;
+    uint32_t lblocks = (uint32_t)((total_tasks + 255u) / 256u);
+    if (lblocks > 65535u) lblocks = 65535u;
+    leaf_hash_kernel<<<lblocks, 256>>>(w->d_leaves, w->d_tree, n, w->raw_leaves, w->num_nodes, w->max_leaves);
+    e = cudaGetLastError(); if (e != cudaSuccess) { set_err("leaf_hash_kernel", e); return 7; }
+
+    uint32_t start_index = w->num_nodes;
+    while (start_index > 0) {
+        uint32_t start = (start_index - 1u) / 8u;
+        uint32_t end = start * 8u + 1u;
+        uint32_t count = end - start;
+        size_t tasks = (size_t)count * n;
+        uint32_t pblocks = (uint32_t)((tasks + 127u) / 128u);
+        if (pblocks > 65535u) pblocks = 65535u;
+        parent_hash_kernel<<<pblocks, 128>>>(w->d_tree, n, start, count);
+        e = cudaGetLastError(); if (e != cudaSuccess) { set_err("parent_hash_kernel", e); return 8; }
+        start_index = start;
+    }
+
+    uint32_t fblocks = (n + 63u) / 64u;
+    finalize_kernel<<<fblocks, 64>>>(w->d_tree, w->d_counters, n, target, generation,
+                                     verify_mode ? w->d_proof_targets : nullptr,
+                                     w->d_hit_count, w->d_hits, w->padding_depth);
+    e = cudaGetLastError(); if (e != cudaSuccess) { set_err("finalize_kernel", e); return 9; }
+    e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { set_err("cudaDeviceSynchronize", e); return 10; }
+
+    if (verify_mode && out_proof_targets) {
+        e = cudaMemcpy(out_proof_targets, w->d_proof_targets, (size_t)n * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) { set_err("copy proof_targets", e); return 11; }
+    }
+    if (out_hit_count) {
+        e = cudaMemcpy(out_hit_count, w->d_hit_count, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) { set_err("copy hit_count", e); return 12; }
+    }
+    if (out_hits) {
+        e = cudaMemcpy(out_hits, w->d_hits, 64 * sizeof(GpuHit), cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) { set_err("copy hits", e); return 13; }
+    }
+    return 0;
+}

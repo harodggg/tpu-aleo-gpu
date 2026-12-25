@@ -1,0 +1,82 @@
+# tpu-aleo-gpu
+
+GPU version of the Aleo PoSW prover for F2Pool. Isolated from the FPGA repository
+(`/Users/xbtg-/Github/tpu-aleo`) so other agents working there are not disturbed.
+
+## Architecture
+
+```
+CPU host (Rust, F2Pool Stratum TLS):
+  mining.notify -> epoch_hash / pool_address / share_target / job_id / generation
+  per epoch: capture snarkVM witness op trace (with_trace_tape) -> compile flat GPU program
+  per batch: generate public leaves for counters (parallel CPU) -> upload public leaves
+  poll only stats/hits; on hit -> mining.submit; worker name is forced to contain "gpu"
+
+GPU (CUDA, RTX 4090 / sm_89 first version):
+  witness_kernel: one thread per counter; executes all witness ops (mul, inv, ternary,
+    bool ops, field_neq, field_to_bit) over Montgomery field elements
+  leaf_hash_kernel + parent_hash_kernel: full 8-ary SHA3-256 Merkle tree on GPU
+  finalize_kernel: padding depth, root -> u64 proof_target, compare proof_target >= pool_target
+    only hits are written to a result buffer (atomic hit count + hit entries)
+```
+
+The GPU compares the target itself; the CPU only receives hit candidates (plus periodic
+attempt counters), never per-proof proof targets.
+
+## Build (Linux + CUDA, RTX 4090)
+
+```bash
+bash scripts/build_cuda.sh          # libgpu_kernel.so (sm_89)
+cargo build --release               # aleo-gpu-prover (F2Pool host)
+```
+
+Dependencies on a fresh Ubuntu CUDA image: `pkg-config libssl-dev` and Rust (rustup).
+
+## Commands
+
+```bash
+export ALEO_GPU_LIB=./libgpu_kernel.so RUST_LOG=info
+
+# 1) Verify GPU witness + proof_target bit-exact against a ZPUT1 trace
+./target/release/aleo-gpu-prover verify-trace \
+  --trace testdata/epoch_witness.zputrace \
+  --expected testdata/full_witness_exp.out --batch 1
+
+# 2) Benchmark GPU witness + Merkle + target compare (no host per-proof compare)
+./target/release/aleo-gpu-prover bench-trace \
+  --trace testdata/epoch_witness.zputrace --batch 4096 --iters 1
+
+# 3) Real F2Pool mining (worker suffix must show gpu; e.g. account.gpu)
+#    --pool stratum+ssl://aleo.f2pool.com:4420
+./target/release/aleo-gpu-prover mine \
+  --pool stratum+ssl://aleo.f2pool.com:4420 \
+  --worker harodggg.gpu --batch 4096 --report-secs 5 --max-runtime-secs 120
+```
+
+`--worker` without "gpu" is automatically suffixed with `.gpu`.
+
+## First-version vast.ai RTX 4090 results (logs in `logs/`)
+
+All tests ran on a vast.ai RTX 4090 24GB (CUDA 12.4, driver 580.126.20).
+
+- `logs/verify-trace.log`:
+  - 30,624 private leaves checked, **0 mismatches**, GPU proof_target == CPU reference.
+- `logs/bench-4096.log`: batch 4096 -> **8,867.54 proof/s** (0.462s).
+- `logs/bench-8192.log`: batch 8192 -> **14,916.38 proof/s** (0.549s; ~18GB VRAM).
+- `logs/f2pool-gpu-vast4090.log`: real F2Pool connection via TLS:
+  - `authorized worker=harodggg.gpu dialect=F2Pool`
+  - real `mining.notify` (epoch 70410, target 8388608, pool address), current epoch trace
+    captured: 29,959 ops / 1,121,532 LC terms / 30,460 leaves;
+  - GPU worker stats: `pack_ms ~17-20`, `gpu_ms ~438-445` per batch 4096,
+    sustained **~8.7-9.0k proof/s**;
+  - no share found during the ~45s test run (at target 8,388,608 expected mean ~16 min/share
+    at this rate).
+
+Notes:
+- On the vast.ai hosts tested, direct TLS from the container to `aleo.f2pool.com:4420`
+  was reset by the peer (see `logs/vast-cn-f2pool-tls-fail.log`). The successful F2Pool
+  run relayed the container's TLS connection through a local TCP relay via an SSH reverse
+  tunnel; protocol/TLS still terminated end-to-end between the GPU host and F2Pool.
+  For production, use a host/IP with direct F2Pool access or a stable proxy.
+- Default `--batch 4096` (~10GB VRAM) is safe; 8192 works on 24GB but leaves little margin.
+- First version targets only RTX 4090 (`-arch=sm_89`).

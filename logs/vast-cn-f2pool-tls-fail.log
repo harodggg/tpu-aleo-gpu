@@ -1,0 +1,11 @@
+[2m2026-12-25T16:16:49.573197Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m connecting pool stratum+ssl://aleo.f2pool.com:4420 (TLS) worker=harodggg.gpu (GPU miner: CUDA witness + on-GPU Merkle/target compare)
+[2m2026-12-25T16:16:51.077416Z[0m [33m WARN[0m [2maleo_gpu_prover::miner[0m[2m:[0m pool connect attempt 1/4 failed: TLS handshake with aleo.f2pool.com:4420 failed: Connection reset by peer (os error 104): Connection reset by peer (os error 104)
+[2m2026-12-25T16:16:53.381613Z[0m [33m WARN[0m [2maleo_gpu_prover::miner[0m[2m:[0m pool connect attempt 2/4 failed: TLS handshake with aleo.f2pool.com:4420 failed: Connection reset by peer (os error 104): Connection reset by peer (os error 104)
+[2m2026-12-25T16:16:55.692865Z[0m [33m WARN[0m [2maleo_gpu_prover::miner[0m[2m:[0m pool connect attempt 3/4 failed: TLS handshake with aleo.f2pool.com:4420 failed: Connection reset by peer (os error 104): Connection reset by peer (os error 104)
+[2m2026-12-25T16:16:57.976253Z[0m [33m WARN[0m [2maleo_gpu_prover::miner[0m[2m:[0m pool connect attempt 4/4 failed: TLS handshake with aleo.f2pool.com:4420 failed: Connection reset by peer (os error 104): Connection reset by peer (os error 104)
+Error: TLS handshake with aleo.f2pool.com:4420 failed
+
+Caused by:
+    0: Connection reset by peer (os error 104)
+    1: Connection reset by peer (os error 104)
+RC=1

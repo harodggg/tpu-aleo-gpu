@@ -1,0 +1,4 @@
+[2m2026-12-25T16:27:22.608620Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m bench: ops=30624 terms=1224677 raw_leaves=31125 batch=8192 iters=1
+[2m2026-12-25T16:27:23.598231Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m warmup done in 0.556s
+[2m2026-12-25T16:27:24.147528Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=8192 elapsed=0.549s rate=14916.38 proof/s
+BENCH_RC=0
