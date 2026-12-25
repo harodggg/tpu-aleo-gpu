@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use num_bigint::BigUint;
 use serde_json::{json, Value as JsonValue};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -71,6 +71,7 @@ struct GlobalStats {
 struct PendingShare {
     job_id: String,
     counter: u64,
+    counter_text: String,
     proof_target: u64,
     target: u64,
 }
@@ -421,6 +422,17 @@ fn build_epoch_context(
     let program = puzzle_cache
         .get_epoch_program(epoch_hash)
         .context("get_epoch_program failed")?;
+    {
+        let mut ih: BTreeMap<String, usize> = BTreeMap::new();
+        if let Ok(instrs) = program.instructions() {
+            for ins in instrs {
+                let s = format!("{}", ins);
+                let name = s.split_whitespace().next().unwrap_or("?").to_string();
+                *ih.entry(name).or_insert(0) += 1;
+            }
+        }
+        info!("epoch program instruction mix: {:?}", ih);
+    }
     let trace = if let Some(path) = sample_trace_file {
         info!("using trace file {} for epoch trace", path.display());
         Trace::parse(path)?
@@ -430,13 +442,64 @@ fn build_epoch_context(
         let inputs = program.construct_inputs(&mut rng)?;
         let (leaves, stats, tape) = with_trace_tape(0, || program.to_leaves::<AleoV0>(inputs));
         let _leaves = leaves?;
-        info!(
-            "captured epoch trace: ops={} vars={} tape_constraints={} elapsed_ms={}",
-            tape.ops.len(),
-            tape.variables.len(),
-            tape.constraints.len(),
-            t0.elapsed().as_millis()
-        );
+        {
+            let mut out_keys = HashSet::new();
+            for op in &tape.ops {
+                if !op.out.is_public {
+                    out_keys.insert(op.out.index);
+                }
+            }
+            let mut hist: BTreeMap<String, usize> = BTreeMap::new();
+            let mut samples = Vec::new();
+            let mut missing = 0usize;
+            for v in &tape.variables {
+                if !v.is_public && !out_keys.contains(&v.index) {
+                    missing += 1;
+                    *hist.entry(v.scope.clone()).or_insert(0) += 1;
+                    if samples.len() < 8 {
+                        samples.push(format!("idx={} scope={} val={}", v.index, v.scope, v.value_hex()));
+                    }
+                }
+            }
+            let mut miss_items: Vec<(u64, String)> = tape
+                .variables
+                .iter()
+                .filter(|v| !v.is_public && !out_keys.contains(&v.index))
+                .map(|v| (v.index, v.value_hex()))
+                .collect();
+            miss_items.sort();
+            let idx_range = miss_items
+                .first()
+                .zip(miss_items.last())
+                .map(|(a, b)| format!("{}-{}", a.0, b.0))
+                .unwrap_or_default();
+            let bits: String = miss_items
+                .iter()
+                .map(|(_, h)| {
+                    if h.bytes().all(|c| c == b'0') {
+                        '0'
+                    } else if h.bytes().rev().next() == Some(b'1')
+                        && h[..h.len() - 1].bytes().all(|c| c == b'0')
+                    {
+                        '1'
+                    } else {
+                        'X'
+                    }
+                })
+                .collect();
+            info!(
+                "captured epoch trace: ops={} vars={} tape_constraints={} elapsed_ms={} | untraced_private_vars={} range={} scopes={:?} bits={} samples={:?}",
+                tape.ops.len(),
+                tape.variables.len(),
+                tape.constraints.len(),
+                t0.elapsed().as_millis(),
+                missing,
+                idx_range,
+                hist,
+                bits,
+                samples
+            );
+        }
         let _ = stats;
         trace_from_tape(&tape)?
     };
@@ -568,6 +631,144 @@ fn pack_batch_public_leaves(
     Ok(buf)
 }
 
+pub fn run_verify_epoch(epoch_hash_hex: &str, address_str: &str, counter: u64) -> Result<()> {
+    let epoch_bytes = hex::decode(epoch_hash_hex).context("epoch_hash hex decode")?;
+    let epoch_hash = BlockHash::from_bytes_le(&epoch_bytes)?;
+    let address = Address::<Network>::from_str(address_str)?;
+    let cache = SynthesisPuzzle::<Network, AleoV0>::new();
+    let program = cache.get_epoch_program(epoch_hash)?;
+    let partial = PartialSolution::new(epoch_hash, address, counter)?;
+    let mut rng = ChaChaRng::seed_from_u64(*partial.id());
+    let inputs = program.construct_inputs(&mut rng)?;
+    let (leaves_res, _stats, tape) = with_trace_tape(0, || program.to_leaves::<AleoV0>(inputs));
+    let leaves_snarkvm = leaves_res?;
+    let trace = trace_from_tape(&tape)?;
+    // Stock (constraint-enforcing) synthesis reference for the same inputs.
+    let stock_leaves = {
+        let mut rng2 = ChaChaRng::seed_from_u64(*partial.id());
+        let inputs2 = program.construct_inputs(&mut rng2)?;
+        program.to_leaves::<AleoV0>(inputs2)?
+    };
+
+    let mut out_keys = HashSet::new();
+    for op in &tape.ops {
+        if !op.out.is_public {
+            out_keys.insert(op.out.index);
+        }
+    }
+    let untraced: Vec<&snarkvm_circuit_environment::TraceVariable> = tape
+        .variables
+        .iter()
+        .filter(|v| !v.is_public && !out_keys.contains(&v.index))
+        .collect();
+    info!(
+        "verify-epoch: ops={} vars={} untraced_private={}",
+        tape.ops.len(),
+        tape.variables.len(),
+        untraced.len()
+    );
+    if !untraced.is_empty() {
+        for v in untraced.iter().take(4) {
+            info!("  untraced sample idx={} val={}", v.index, v.value_hex());
+        }
+        bail!("epoch trace still has {} untraced private variables", untraced.len());
+    }
+    let compiled = trace.compile()?;
+    info!(
+        "verify-epoch: compiled ops={} terms={} raw_leaves={} padded={}",
+        compiled.ops.len(),
+        compiled.terms.len(),
+        compiled.raw_leaves,
+        compiled.padded_leaves
+    );
+    let worker = GpuWorker::load(&compiled, 1)?;
+    let normals = public_leaves_for_counter(&program, epoch_hash, address, counter)?;
+    let nl = compiled.public_len as usize;
+    let r_limbs = bigint_to_limbs(&crate::trace::r_big());
+    let zero = [0u64; 4];
+    let one = [1u64, 0, 0, 0];
+    let mut pub_mont = vec![0u64; nl * 4];
+    for leaf in 0..nl {
+        let m = if normals[leaf] == zero {
+            zero
+        } else if normals[leaf] == one {
+            r_limbs
+        } else {
+            to_mont_limbs(&crate::trace::limbs_to_bigint(&normals[leaf]))
+        };
+        pub_mont[leaf * 4..leaf * 4 + 4].copy_from_slice(&m);
+    }
+    let res = worker.run(&pub_mont, &[counter], 0, 0, true)?;
+    let gpu_target = res.proof_targets.first().copied().unwrap_or(0);
+
+    // Compare every raw leaf against trace values (trace sample used the same counter).
+    let expected_normal = trace.all_leaf_values_normal(compiled.public_len);
+    let mut mismatches = 0usize;
+    for leaf in 0..compiled.raw_leaves as usize {
+        let exp_m = to_mont_limbs(&crate::trace::limbs_to_bigint(&expected_normal[leaf]));
+        let got = &res.leaves_out[leaf * 4..leaf * 4 + 4];
+        if got != exp_m.as_slice() {
+            if mismatches < 8 {
+                info!(
+                    "LEAF MISMATCH leaf={} expected_mont={:x?} got_mont={:x?}",
+                    leaf, exp_m, got
+                );
+            }
+            mismatches += 1;
+        }
+    }
+    let cpu_target =
+        merkle_cpu::proof_target_from_normals(&expected_normal, compiled.padded_leaves as usize)?;
+    // Compare against snarkVM's own KaryMerkleTree proof target.
+    let snark_target = {
+        use snarkvm_console_algorithms::Sha3_256 as SnarkVmSha3;
+        use snarkvm_console_collections::kary_merkle_tree::KaryMerkleTree;
+        let hasher = SnarkVmSha3::default();
+        let tree = KaryMerkleTree::<SnarkVmSha3, SnarkVmSha3, 9, 8>::new(
+            &hasher,
+            &hasher,
+            &leaves_snarkvm,
+        )?;
+        let root_bits = &tree.root().0;
+        let mut value: u64 = 0;
+        for bit in &root_bits[0..64] {
+            value = value.wrapping_shl(1) | (*bit as u64);
+        }
+        if value == 0 { u64::MAX } else { u64::MAX / value }
+    };
+    let stock_target = {
+        use snarkvm_console_algorithms::Sha3_256 as SnarkVmSha3;
+        use snarkvm_console_collections::kary_merkle_tree::KaryMerkleTree;
+        let hasher = SnarkVmSha3::default();
+        let tree = KaryMerkleTree::<SnarkVmSha3, SnarkVmSha3, 9, 8>::new(
+            &hasher,
+            &hasher,
+            &stock_leaves,
+        )?;
+        let root_bits = &tree.root().0;
+        let mut value: u64 = 0;
+        for bit in &root_bits[0..64] {
+            value = value.wrapping_shl(1) | (*bit as u64);
+        }
+        if value == 0 { u64::MAX } else { u64::MAX / value }
+    };
+    info!(
+        "verify-epoch result: leaves_checked={} mismatches={} gpu_target={} cpu_target={} snarkvm_target={} stock_target={} target_match={}",
+        compiled.raw_leaves,
+        mismatches,
+        gpu_target,
+        cpu_target,
+        snark_target,
+        stock_target,
+        gpu_target == cpu_target && gpu_target == snark_target && gpu_target == stock_target
+    );
+    if mismatches != 0 || gpu_target != cpu_target || gpu_target != snark_target || gpu_target != stock_target {
+        bail!("verify-epoch failed");
+    }
+    info!("VERIFY EPOCH OK: all leaves bit-exact + proof_target matches CPU");
+    Ok(())
+}
+
 pub fn run_check_public(
     trace_path: &PathBuf,
     epoch_hash_hex: &str,
@@ -680,6 +881,13 @@ async fn run_session(
     );
 
     let stop = Arc::new(AtomicBool::new(false));
+    struct SessionStopGuard(Arc<AtomicBool>);
+    impl Drop for SessionStopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _stop_guard = SessionStopGuard(stop.clone());
     let pending = Arc::new(Mutex::new(HashMap::<u64, PendingShare>::new()));
     let global = Arc::new(GlobalStats::default());
     let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
@@ -847,8 +1055,8 @@ async fn run_session(
                 global.accepted.fetch_add(1, Ordering::Relaxed);
                 if let Some(p) = pending_info {
                     info!(
-                        "SHARE ACCEPTED id={} worker={} job={} counter={} proof_target={} target={}",
-                        id, worker, p.job_id, p.counter, p.proof_target, p.target
+                        "SHARE ACCEPTED id={} worker={} job={} counter={} counter_text={} proof_target={} target={}",
+                        id, worker, p.job_id, p.counter, p.counter_text, p.proof_target, p.target
                     );
                 } else {
                     info!("SHARE ACCEPTED id={}", id);
@@ -857,8 +1065,8 @@ async fn run_session(
                 global.rejected.fetch_add(1, Ordering::Relaxed);
                 if let Some(p) = pending_info {
                     warn!(
-                        "SHARE REJECTED id={} worker={} job={} counter={} proof_target={} target={} error={}",
-                        id, worker, p.job_id, p.counter, p.proof_target, p.target,
+                        "SHARE REJECTED id={} worker={} job={} counter={} counter_text={} proof_target={} target={} error={}",
+                        id, worker, p.job_id, p.counter, p.counter_text, p.proof_target, p.target,
                         err.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string())
                     );
                 }
@@ -905,9 +1113,12 @@ fn mining_loop(
         }
         if job.generation != last_generation {
             last_generation = job.generation;
-            counter = session_seed
+            // Keep counters below 2^48: some pool backends parse/validate counters
+            // through JS-safe numeric paths (< 2^53).
+            counter = (session_seed
                 ^ job.generation.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ 0x4750_5500_0000_0000; // "GPU" marker in high bits
+                ^ 0x4750_5500_0000_0000)
+                & 0x0000_FFFF_FFFF_FFFF;
             info!(
                 "GPU worker={} new job={} generation={} target={} counter_start={}",
                 worker, job.job_id, job.generation, target, counter
@@ -924,6 +1135,9 @@ fn mining_loop(
                 worker,
                 hex::encode(job.epoch_hash.to_bytes_le()?)
             );
+            // Release the previous epoch's GPU buffers before allocating the new ones
+            // (batch=8192 uses most of the 24GB VRAM on a 4090).
+            cached = None;
             let ctx = build_epoch_context(
                 job.epoch_hash,
                 job.pool_address,
@@ -933,32 +1147,62 @@ fn mining_loop(
             cached = Some((job.epoch_hash, ctx));
         }
         let ctx = &cached.as_ref().unwrap().1;
-        let n_counters: Vec<u64> = (0..batch as u64).map(|i| counter.wrapping_add(i)).collect();
+        let cur_batch = ctx.worker.batch;
+        let n_counters: Vec<u64> = (0..cur_batch as u64).map(|i| counter.wrapping_add(i)).collect();
         let t_pack = Instant::now();
         let pub_buf = pack_batch_public_leaves(ctx, job.epoch_hash, job.pool_address, &n_counters)?;
         let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
         let t_run = Instant::now();
         let res = ctx.worker.run(&pub_buf, &n_counters, target, job.generation as u32, false)?;
         let gpu_ms = t_run.elapsed().as_secs_f64() * 1000.0;
-        attempts_since_report += batch as u64;
-        global.attempts.fetch_add(batch as u64, Ordering::Relaxed);
+        attempts_since_report += cur_batch as u64;
+        global.attempts.fetch_add(cur_batch as u64, Ordering::Relaxed);
 
         if res.hit_count > 0 {
             let n_hits = res.hit_count.min(64) as usize;
+            // Give an in-flight same-epoch job_id rotation (F2Pool pushes a new job_id
+            // with identical epoch_hash) a moment to arrive, then submit against the
+            // latest job_id for the same epoch. A hit from an older epoch is stale.
+            let mut submit_job: Option<(String, u64)> = None;
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(100));
+                let latest = shared.read().unwrap().job.clone();
+                if let Some(latest_job) = latest {
+                    if latest_job.epoch_hash == job.epoch_hash {
+                        submit_job = Some((latest_job.job_id, latest_job.generation));
+                    } else {
+                        submit_job = None;
+                        break;
+                    }
+                }
+            }
             for hit in &res.hits[..n_hits] {
+                let Some((ref job_id, latest_generation)) = submit_job else {
+                    info!(
+                        "GPU HIT STALE EPOCH worker={} old_job={} counter={} proof_target={} (epoch changed before submit)",
+                        worker, job.job_id, hit.counter, hit.proof_target
+                    );
+                    continue;
+                };
                 if hit.generation as u64 != job.generation {
                     continue;
                 }
                 info!(
-                    "GPU HIT worker={} job={} generation={} counter={} proof_target={} target={} (hit {}/{})",
-                    worker, job.job_id, hit.generation, hit.counter, hit.proof_target, target,
+                    "GPU HIT worker={} job={} (kernel_job={} kernel_gen={} latest_gen={}) counter={} proof_target={} target={} (hit {}/{})",
+                    worker, job_id, job.job_id, hit.generation, latest_generation, hit.counter, hit.proof_target, target,
                     n_hits, res.hit_count
                 );
+                // Live F2Pool GPU protocol: mining.submit params are [job_id, counter_hex]
+                // (worker is implicit from the authenticated connection; non-hex counters
+                // are rejected). Verified live: [job, hex] -> result true, [job, "zzz"]
+                // -> invalid-solution.
+                let counter_text = format!("{:x}", hit.counter);
                 let id = next_req_id;
                 next_req_id += 1;
                 let pending_info = PendingShare {
-                    job_id: job.job_id.clone(),
+                    job_id: job_id.clone(),
                     counter: hit.counter,
+                    counter_text: counter_text.clone(),
                     proof_target: hit.proof_target,
                     target,
                 };
@@ -967,19 +1211,23 @@ fn mining_loop(
                     "id": id,
                     "jsonrpc": "2.0",
                     "method": "mining.submit",
-                    "params": [worker, job.job_id, hit.counter.to_string()],
+                    "params": [job_id, counter_text],
                 });
+                info!(
+                    "GPU SUBMIT worker={} job={} counter={} text={} proof_target={} target={}",
+                    worker, job_id, hit.counter, counter_text, hit.proof_target, target
+                );
                 global.submitted.fetch_add(1, Ordering::Relaxed);
                 let _ = tx.send(Outbound { line: request.to_string(), pending: pending_info });
             }
         }
-        counter = counter.wrapping_add(batch as u64);
+        counter = counter.wrapping_add(cur_batch as u64);
         if last_report.elapsed() >= report_every {
             let dt = last_report.elapsed().as_secs_f64().max(1e-9);
             info!(
                 "GPU WORKER stats worker={} batch={} pack_ms={:.1} gpu_ms={:.1} rate={:.1} proof/s job={}",
                 worker,
-                batch,
+                cur_batch,
                 pack_ms,
                 gpu_ms,
                 attempts_since_report as f64 / dt,

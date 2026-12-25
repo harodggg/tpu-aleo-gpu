@@ -10,7 +10,9 @@ CPU host (Rust, F2Pool Stratum TLS):
   mining.notify -> epoch_hash / pool_address / share_target / job_id / generation
   per epoch: capture snarkVM witness op trace (with_trace_tape) -> compile flat GPU program
   per batch: generate public leaves for counters (parallel CPU) -> upload public leaves
-  poll only stats/hits; on hit -> mining.submit; worker name is forced to contain "gpu"
+  poll only stats/hits; on hit -> mining.submit [job_id, counter_hex] (live F2Pool GPU
+  protocol: worker is implicit from the authenticated connection, counter is hex);
+  worker name is forced to contain "gpu"
 
 GPU (CUDA, RTX 4090 / sm_89 first version):
   witness_kernel: one thread per counter; executes all witness ops (mul, inv, ternary,
@@ -63,14 +65,30 @@ All tests ran on a vast.ai RTX 4090 24GB (CUDA 12.4, driver 580.126.20).
   - 30,624 private leaves checked, **0 mismatches**, GPU proof_target == CPU reference.
 - `logs/bench-4096.log`: batch 4096 -> **8,867.54 proof/s** (0.462s).
 - `logs/bench-8192.log`: batch 8192 -> **14,916.38 proof/s** (0.549s; ~18GB VRAM).
-- `logs/f2pool-gpu-vast4090.log`: real F2Pool connection via TLS:
+- `logs/f2pool-gpu-vast4090.log`: first real F2Pool connection via TLS:
   - `authorized worker=harodggg.gpu dialect=F2Pool`
   - real `mining.notify` (epoch 70410, target 8388608, pool address), current epoch trace
     captured: 29,959 ops / 1,121,532 LC terms / 30,460 leaves;
   - GPU worker stats: `pack_ms ~17-20`, `gpu_ms ~438-445` per batch 4096,
-    sustained **~8.7-9.0k proof/s**;
-  - no share found during the ~45s test run (at target 8,388,608 expected mean ~16 min/share
-    at this rate).
+    sustained **~8.7-9.0k proof/s**.
+- `logs/verify-epoch-accepted.log`: real epoch 70429 / pool address / accepted counter:
+  GPU leaves == CPU == snarkVM `KaryMerkleTree` == stock synthesis proof_target
+  `11712970`, untraced_private=0.
+- `logs/f2pool-gpu-accepted-vast4090.log`: live F2Pool **accepted share**:
+  - `SHARE ACCEPTED id=10 worker=harodggg.gpu job=R1iDJBGjAc counter=23228667751160
+    counter_text=1520587d6af8 proof_target=11712970 target=2097152`
+  - F2Pool panel shows worker `gpu` (under the account) after accepted shares.
+  - Note: the earlier `gputest` entry in the panel was from a protocol probe worker
+    (`harodggg.gputest`), not the real miner.
+
+Correct F2Pool GPU protocol details (verified live):
+- `mining.submit` params are `[job_id, counter_hex]` (counter as hex string, worker
+  implicit from the connection). Sending `[worker, job_id, counter]` or
+  `[job_id, worker, counter]` returns `unknown-work` / `invalid-solution`.
+- Some epochs contain private witness variables produced by `div.w`/`rem.w`/`shr.w`
+  (`unsigned_division_via_witness`). `patches/snarkvm-circuit-types-integers-5.1.0`
+  records `udivbit` witness ops for those quotient/remainder bits so the GPU reproduce
+  all leaves bit-exactly.
 
 Notes:
 - On the vast.ai hosts tested, direct TLS from the container to `aleo.f2pool.com:4420`

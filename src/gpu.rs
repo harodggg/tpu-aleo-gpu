@@ -16,6 +16,7 @@ type CreateFn = unsafe extern "C" fn(
     u32,
     u32,
     *const u32,
+    *const u32,
 ) -> *mut c_void;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 type RunFn = unsafe extern "C" fn(
@@ -58,7 +59,20 @@ impl GpuWorker {
             let destroy: DestroyFn = *lib.get(b"gpu_worker_destroy\0")?;
             let run: RunFn = *lib.get(b"gpu_worker_run\0")?;
             let last_error: ErrorFn = *lib.get(b"gpu_last_error\0")?;
+            // Adaptive batch size: leaves (raw_leaves*32) + tree buffer
+            // ((num_nodes + raw_leaves)*32) per witness on device. Keep ~18GiB budget
+            // so epochs with large padded trees still fit on a 24GB RTX 4090.
+            let max_leaves = program.padded_leaves;
+            let num_nodes = (max_leaves - 1) / 7;
+            let nodes_needed = num_nodes + program.raw_leaves;
+            let per_witness = ((program.raw_leaves as u64) + (nodes_needed as u64)) * 32;
+            let budget: u64 = 18u64 * 1024 * 1024 * 1024;
+            let mut eff_batch = batch.min((budget / per_witness.max(1)).max(1) as u32);
+            if eff_batch > 64 {
+                eff_batch = (eff_batch / 64) * 64;
+            }
             let empty_hash = crate::merkle_cpu::empty_hash_words();
+            let zero_leaf_hash = crate::merkle_cpu::zero_leaf_hash_words();
             let worker = create(
                 program.ops.as_ptr(),
                 program.ops.len() as u32,
@@ -67,11 +81,20 @@ impl GpuWorker {
                 program.public_len,
                 program.raw_leaves,
                 program.padded_leaves,
-                batch,
+                eff_batch,
                 empty_hash.as_ptr(),
+                zero_leaf_hash.as_ptr(),
             );
+            let last_error_str = unsafe {
+                let p = last_error();
+                if p.is_null() {
+                    "unknown CUDA error".to_string()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().to_string()
+                }
+            };
             if worker.is_null() {
-                return Err(anyhow!("gpu_worker_create failed"));
+                return Err(anyhow!("gpu_worker_create failed (batch={}): {}", eff_batch, last_error_str));
             }
             Ok(Self {
                 _lib: lib,
@@ -79,7 +102,7 @@ impl GpuWorker {
                 destroy,
                 run,
                 last_error,
-                batch,
+                batch: eff_batch,
                 public_len: program.public_len,
                 raw_leaves: program.raw_leaves,
             })

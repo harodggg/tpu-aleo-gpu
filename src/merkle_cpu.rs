@@ -73,6 +73,16 @@ pub fn empty_hash_words() -> [u32; 8] {
     out
 }
 
+/// SHA3-256 of the all-zero 32-byte padded leaf preimage.
+pub fn zero_leaf_hash_words() -> [u32; 8] {
+    let h = sha3_256(&[0u8; 32]);
+    let mut out = [0u32; 8];
+    for i in 0..8 {
+        out[i] = u32::from_le_bytes(h[i * 4..(i + 1) * 4].try_into().unwrap());
+    }
+    out
+}
+
 pub fn root_to_proof_target(root: &[u8; DIGEST]) -> u64 {
     let mut value: u64 = 0;
     for i in 0..64 {

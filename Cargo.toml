@@ -18,6 +18,8 @@ full = [
   "dep:snarkvm-console-account",
   "dep:snarkvm-console-types",
   "dep:snarkvm-console-program",
+  "dep:snarkvm-console-collections",
+  "dep:snarkvm-console-algorithms",
   "dep:snarkvm-circuit-network",
   "dep:snarkvm-circuit-environment",
   "dep:snarkvm-circuit-types",
@@ -51,6 +53,8 @@ snarkvm-console-network = { version = "5.1.0", optional = true }
 snarkvm-console-account = { version = "5.1.0", optional = true }
 snarkvm-console-types = { version = "5.1.0", optional = true }
 snarkvm-console-program = { version = "5.1.0", optional = true }
+snarkvm-console-collections = { version = "5.1.0", optional = true }
+snarkvm-console-algorithms = { version = "5.1.0", optional = true }
 snarkvm-circuit-network = { version = "5.1.0", optional = true }
 snarkvm-circuit-environment = { version = "5.1.0", optional = true }
 snarkvm-circuit-types = { version = "5.1.0", optional = true }
@@ -60,6 +64,7 @@ snarkvm-circuit-environment = { path = "patches/snarkvm-circuit-environment" }
 snarkvm-circuit-types-field = { path = "patches/snarkvm-circuit-types-field" }
 snarkvm-circuit-types-boolean = { path = "patches/snarkvm-circuit-types-boolean" }
 snarkvm-circuit-network = { path = "patches/snarkvm-circuit-network" }
+snarkvm-circuit-types-integers = { path = "patches/snarkvm-circuit-types-integers-5.1.0" }
 
 [profile.release]
 opt-level = 3

@@ -290,7 +290,7 @@ impl Trace {
         for op in &self.ops {
             let kind = match op.op.as_str() {
                 "mul" => 0u32,
-                "inv" | "field_inv_or_one" => 1,
+                "field_inv_or_one" => 1,
                 "ternary" | "bool_ternary" => 2,
                 "bool_and" => 3,
                 "bool_or" => 4,
@@ -299,6 +299,9 @@ impl Trace {
                 "field_to_bit" => 7,
                 "bool_nand" => 8,
                 "bool_nor" => 9,
+                "udivbit" => 10,
+                "inv" => 11,
+                "div" => 12,
                 other => bail!("unsupported witness op {}", other),
             };
             let (a_start, a_len) = push_lc(&op.a, &mut terms);

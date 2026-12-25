@@ -85,6 +85,11 @@ impl<F: PrimeField> R1CS<F> {
     }
 
     /// Appends the given scope to the current environment.
+    /// Returns the current scope name.
+    pub(crate) fn current_scope(&self) -> String {
+        self.counter.scope()
+    }
+
     pub(crate) fn push_scope<S: Into<String>>(&mut self, name: S) -> Result<(), String> {
         self.counter.push(name)
     }

@@ -41,6 +41,15 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         iters: u32,
     },
+    /// Verify GPU leaves + proof_target for a real epoch_hash/address/counter against snarkVM trace.
+    VerifyEpoch {
+        #[arg(long)]
+        epoch_hash: String,
+        #[arg(long)]
+        address: String,
+        #[arg(long, default_value_t = 0)]
+        counter: u64,
+    },
     /// Check public-leaf generation mapping against a sample trace (full feature).
     CheckPublic {
         #[arg(long)]
@@ -81,6 +90,17 @@ fn main() -> Result<()> {
     match args.cmd {
         Cmd::VerifyTrace { trace, expected, batch } => cmd_verify_trace(&trace, &expected, batch),
         Cmd::BenchTrace { trace, batch, iters } => cmd_bench_trace(&trace, batch, iters),
+        Cmd::VerifyEpoch { epoch_hash, address, counter } => {
+            #[cfg(feature = "full")]
+            {
+                miner::run_verify_epoch(&epoch_hash, &address, counter)
+            }
+            #[cfg(not(feature = "full"))]
+            {
+                let _ = (epoch_hash, address, counter);
+                bail!("built without `full` feature")
+            }
+        }
         Cmd::CheckPublic { trace, epoch_hash, address, counter } => {
             #[cfg(feature = "full")]
             {

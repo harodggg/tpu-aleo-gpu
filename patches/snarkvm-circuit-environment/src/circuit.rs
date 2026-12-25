@@ -68,6 +68,7 @@ pub struct TraceVariable {
     pub is_public: bool,
     pub index: u64,
     pub value: Field,
+    pub scope: String,
 }
 
 impl TraceVariable {
@@ -158,7 +159,7 @@ fn record_witness_op(
                 };
                 tape.ops.push(TraceWitnessOp {
                     op,
-                    out: TraceVariable { is_public, index, value: out.value() },
+                    out: TraceVariable { is_public, index, value: out.value(), scope: String::new() },
                     a: trace_lc(a),
                     b: trace_lc(b),
                     c: trace_lc(c),
@@ -393,10 +394,12 @@ impl Environment for Circuit {
                     if TRACE_TAPE_ACTIVE.load(Ordering::Relaxed) && !mode.is_constant() {
                         if let Ok(mut guard) = TRACE_TAPE.lock() {
                             if let Some(tape) = guard.as_mut() {
+                                let scope = CIRCUIT.with(|c| c.borrow().current_scope());
                                 tape.variables.push(TraceVariable {
                                     is_public: matches!(mode, Mode::Public),
                                     index: variable.index(),
                                     value: variable.value(),
+                                    scope,
                                 });
                             }
                         }

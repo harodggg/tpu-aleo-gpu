@@ -1,0 +1,4 @@
+[2m2026-12-25T20:29:51.352272Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch: ops=31176 vars=31676 untraced_private=0
+[2m2026-12-25T20:29:53.255123Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch: compiled ops=31176 terms=1573399 raw_leaves=31677 padded=32768
+[2m2026-12-25T20:29:54.771826Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch result: leaves_checked=31677 mismatches=0 gpu_target=11712970 cpu_target=11712970 snarkvm_target=11712970 stock_target=11712970 target_match=true
+[2m2026-12-25T20:29:54.771917Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m VERIFY EPOCH OK: all leaves bit-exact + proof_target matches CPU
