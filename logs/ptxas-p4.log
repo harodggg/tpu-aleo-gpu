@@ -1,0 +1,25 @@
+ptxas info    : 0 bytes gmem, 420 bytes cmem[3]
+ptxas info    : Compiling entry function '_Z15finalize_kernelPmPKmjmjS_PjP6GpuHitj' for 'sm_89'
+ptxas info    : Function properties for _Z15finalize_kernelPmPKmjmjS_PjP6GpuHitj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, 420 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z18parent_hash_kernelPmjjj' for 'sm_89'
+ptxas info    : Function properties for _Z18parent_hash_kernelPmjjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 239 registers, 372 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z18bottom_hash_kernelPK2FePKhPKjPmjjjjj' for 'sm_89'
+ptxas info    : Function properties for _Z18bottom_hash_kernelPK2FePKhPKjPmjjjjj
+    256 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 165 registers, 256 bytes cumulative stack size, 404 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z20pow2_selftest_kernelPK2FejS1_jPj' for 'sm_89'
+ptxas info    : Function properties for _Z20pow2_selftest_kernelPK2FejS1_jPj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 52 registers, 392 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z18materialize_kernelPK2FePKhPKjPS_jj' for 'sm_89'
+ptxas info    : Function properties for _Z18materialize_kernelPK2FePKhPKjPS_jj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, 392 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z14witness_kernelPK5GpuOpjPK7GpuTermPK5GpuLcPK9GpuBitOutP2FeSC_Phj' for 'sm_89'
+ptxas info    : Function properties for _Z14witness_kernelPK5GpuOpjPK7GpuTermPK5GpuLcPK9GpuBitOutP2FeSC_Phj
+    128 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 88 registers, 128 bytes cumulative stack size, 420 bytes cmem[0], 684 bytes cmem[2]

@@ -33,6 +33,9 @@ struct GpuHit { uint32_t generation; uint32_t _pad; uint64_t counter; uint64_t p
 
 #define BOOL_FLAG 0x80000000u
 #define DIRECT_BOOL_FLAG 0x40000000u
+#define CACHE_STORE_FLAG 0x20000000u
+#define CACHE_LOAD_FLAG 0x10000000u
+#define LC_ID_MASK 0x0fffffffu
 #define INDEX_MASK 0x3fffffffu
 // Repeated modular doubling is cheaper than full Montgomery CIOS only for
 // small exponents; larger pow2 coefficients use the precomputed Montgomery c.
@@ -329,77 +332,122 @@ __device__ __forceinline__ void arr_sub_5_4(uint32_t r[5], const uint32_t b[4]) 
     if (borrow) r[4] -= 1u;
 }
 
-__device__ __forceinline__ Fe lc_eval(const GpuTerm* terms, const GpuLc* lcs, uint32_t lc_id,
-                                      const Fe* fields, const uint8_t* bools,
+__device__ __forceinline__ Fe accum_term(Fe acc, const GpuTerm& t, const Fe& v, uint8_t b) {
+    uint32_t ckind = t.kind & 3u;
+    if (t.kind & BOOL_FLAG) {
+        if (!b) return acc;
+        if (ckind == 0) {
+            return fe_add(acc, fe_one_mont());
+        } else if (ckind == 1) {
+            return fe_sub(acc, fe_one_mont());
+        } else {
+            // one_mont * coeff_mont * R^-1 == coeff_mont; no multiply needed.
+            Fe coeff;
+            memcpy(&coeff, t.c, sizeof(coeff));
+            return fe_add(acc, coeff);
+        }
+    }
+    if (ckind == 0) {
+        return fe_add(acc, v);
+    } else if (ckind == 1) {
+        return fe_sub(acc, v);
+    } else if (ckind == 3) {
+        uint32_t k = (t.kind >> 2) & 0xffu;
+        Fe prod;
+        if (k <= POW2_DOUBLE_MAX) {
+            prod = mul_pow2_double(v, k);
+        } else {
+            Fe coeff;
+            memcpy(&coeff, t.c, sizeof(coeff));
+            prod = mont_mul(v, coeff);
+        }
+        return fe_add(acc, prod);
+    } else {
+        Fe coeff;
+        memcpy(&coeff, t.c, sizeof(coeff));
+        return fe_add(acc, mont_mul(v, coeff));
+    }
+}
+
+__device__ __forceinline__ Fe lc_eval(const GpuTerm* __restrict__ terms,
+                                      const GpuLc* __restrict__ lcs,
+                                      Fe* __restrict__ lc_cache, uint32_t lc_ref,
+                                      const Fe* __restrict__ fields,
+                                      const uint8_t* __restrict__ bools,
                                       uint32_t n, uint32_t w) {
-    if (lc_id == 0xffffffffu) return fe_zero();
+    if (lc_ref == 0xffffffffu) return fe_zero();
+    uint32_t lc_id = lc_ref & LC_ID_MASK;
+    if (lc_ref & CACHE_LOAD_FLAG) {
+        return lc_cache[(size_t)lc_id * n + w];
+    }
     GpuLc lc = lcs[lc_id];
     Fe acc = fe_zero();
-    for (uint32_t i=0;i<lc.len;i++) {
-        GpuTerm t = terms[lc.start + i];
-        uint32_t ckind = t.kind & 3u;
-        if (t.kind & BOOL_FLAG) {
-            uint8_t b = bools[(size_t)t.leaf * n + w];
-            if (!b) continue;
-            if (ckind == 0) {
-                acc = fe_add(acc, fe_one_mont());
-            } else if (ckind == 1) {
-                acc = fe_sub(acc, fe_one_mont());
-            } else {
-                // one_mont * coeff_mont * R^-1 == coeff_mont; no multiply needed.
-                Fe coeff;
-                memcpy(&coeff, t.c, sizeof(coeff));
-                acc = fe_add(acc, coeff);
-            }
+    uint32_t i = 0;
+    // Process two terms at a time so both leaf loads are issued before either
+    // result is consumed, overlapping their latency with computation.
+    for (; i + 1u < lc.len; i += 2u) {
+        GpuTerm t0 = terms[lc.start + i];
+        GpuTerm t1 = terms[lc.start + i + 1u];
+        Fe v0 = fe_zero(), v1 = fe_zero();
+        uint8_t b0 = 0, b1 = 0;
+        if (t0.kind & BOOL_FLAG) {
+            b0 = bools[(size_t)t0.leaf * n + w];
         } else {
-            Fe v = fields[(size_t)t.leaf * n + w];
-            if (ckind == 0) {
-                acc = fe_add(acc, v);
-            } else if (ckind == 1) {
-                acc = fe_sub(acc, v);
-            } else if (ckind == 3) {
-                uint32_t k = (t.kind >> 2) & 0xffu;
-                Fe prod;
-                if (k <= POW2_DOUBLE_MAX) {
-                    prod = mul_pow2_double(v, k);
-                } else {
-                    Fe coeff;
-                    memcpy(&coeff, t.c, sizeof(coeff));
-                    prod = mont_mul(v, coeff);
-                }
-                acc = fe_add(acc, prod);
-            } else {
-                Fe coeff;
-                memcpy(&coeff, t.c, sizeof(coeff));
-                acc = fe_add(acc, mont_mul(v, coeff));
-            }
+            v0 = fields[(size_t)t0.leaf * n + w];
         }
+        if (t1.kind & BOOL_FLAG) {
+            b1 = bools[(size_t)t1.leaf * n + w];
+        } else {
+            v1 = fields[(size_t)t1.leaf * n + w];
+        }
+        acc = accum_term(acc, t0, v0, b0);
+        acc = accum_term(acc, t1, v1, b1);
+    }
+    if (i < lc.len) {
+        GpuTerm t = terms[lc.start + i];
+        Fe v = fe_zero();
+        uint8_t b = 0;
+        if (t.kind & BOOL_FLAG) {
+            b = bools[(size_t)t.leaf * n + w];
+        } else {
+            v = fields[(size_t)t.leaf * n + w];
+        }
+        acc = accum_term(acc, t, v, b);
+    }
+    if (lc_ref & CACHE_STORE_FLAG) {
+        lc_cache[(size_t)lc_id * n + w] = acc;
     }
     return acc;
 }
 
-__device__ __forceinline__ bool eval_bool_operand(const GpuTerm* terms, const GpuLc* lcs,
-                                                   uint32_t id, const Fe* fields,
-                                                   const uint8_t* bools, uint32_t n, uint32_t w) {
+__device__ __forceinline__ bool eval_bool_operand(const GpuTerm* __restrict__ terms,
+                                                   const GpuLc* __restrict__ lcs,
+                                                   Fe* __restrict__ lc_cache, uint32_t id,
+                                                   const Fe* __restrict__ fields,
+                                                   const uint8_t* __restrict__ bools,
+                                                   uint32_t n, uint32_t w) {
     if (id == 0xffffffffu) return false;
     if (id & DIRECT_BOOL_FLAG) {
         uint32_t slot = id & INDEX_MASK;
         return bools[(size_t)slot * n + w] != 0;
     }
-    Fe a = lc_eval(terms, lcs, id, fields, bools, n, w);
+    Fe a = lc_eval(terms, lcs, lc_cache, id, fields, bools, n, w);
     return !fe_is_zero(a);
 }
 
-__global__ void witness_kernel(const GpuOp* ops, uint32_t nops,
-                               const GpuTerm* terms, const GpuLc* lcs,
-                               const GpuBitOut* bit_outs,
-                               Fe* fields, uint8_t* bools, uint32_t n) {
+__global__ void witness_kernel(const GpuOp* __restrict__ ops, uint32_t nops,
+                               const GpuTerm* __restrict__ terms,
+                               const GpuLc* __restrict__ lcs,
+                               const GpuBitOut* __restrict__ bit_outs,
+                               Fe* __restrict__ lc_cache,
+                               Fe* __restrict__ fields,
+                               uint8_t* __restrict__ bools, uint32_t n) {
     uint32_t w = blockIdx.x * blockDim.x + threadIdx.x;
     if (w >= n) return;
     for (uint32_t i=0;i<nops;i++) {
         GpuOp op = ops[i];
         if (op.kind == 13) { // grouped field_to_bit
-            Fe a = lc_eval(terms, lcs, op.a_lc, fields, bools, n, w);
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
             Fe normal = from_mont(a);
             for (uint32_t k=0;k<op.out_count;k++) {
                 GpuBitOut bo = bit_outs[op.out_start + k];
@@ -409,35 +457,35 @@ __global__ void witness_kernel(const GpuOp* ops, uint32_t nops,
             continue;
         }
         if (op.kind == 0) { // mul (field output)
-            Fe a = lc_eval(terms, lcs, op.a_lc, fields, bools, n, w);
-            Fe b = lc_eval(terms, lcs, op.b_lc, fields, bools, n, w);
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
+            Fe b = lc_eval(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
             fields[(size_t)op.out_leaf * n + w] = mont_mul(a, b);
         } else if (op.kind == 1) { // field_inv_or_one
-            Fe a = lc_eval(terms, lcs, op.a_lc, fields, bools, n, w);
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
             Fe out = fe_is_zero(a) ? fe_one_mont() : fe_inv_mont(a);
             fields[(size_t)op.out_leaf * n + w] = out;
         } else if (op.kind == 11) { // inv: inverse of zero is zero
-            Fe a = lc_eval(terms, lcs, op.a_lc, fields, bools, n, w);
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
             Fe out = fe_is_zero(a) ? fe_zero() : fe_inv_mont(a);
             fields[(size_t)op.out_leaf * n + w] = out;
         } else if (op.kind == 12) { // div: a / b, with b==0 treated as 1
-            Fe a = lc_eval(terms, lcs, op.a_lc, fields, bools, n, w);
-            Fe b = lc_eval(terms, lcs, op.b_lc, fields, bools, n, w);
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
+            Fe b = lc_eval(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
             Fe out = fe_is_zero(b) ? a : mont_mul(a, fe_inv_mont(b));
             fields[(size_t)op.out_leaf * n + w] = out;
         } else if (op.kind == 2) { // field ternary
-            Fe a = lc_eval(terms, lcs, op.a_lc, fields, bools, n, w);
-            Fe b = lc_eval(terms, lcs, op.b_lc, fields, bools, n, w);
-            Fe c = lc_eval(terms, lcs, op.c_lc, fields, bools, n, w);
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
+            Fe b = lc_eval(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
+            Fe c = lc_eval(terms, lcs, lc_cache, op.c_lc, fields, bools, n, w);
             fields[(size_t)op.out_leaf * n + w] = fe_is_zero(a) ? c : b;
         } else if (op.kind == 14) { // bool_ternary: a ? b : c
-            bool ba = eval_bool_operand(terms, lcs, op.a_lc, fields, bools, n, w);
-            bool bb = eval_bool_operand(terms, lcs, op.b_lc, fields, bools, n, w);
-            bool bc = eval_bool_operand(terms, lcs, op.c_lc, fields, bools, n, w);
+            bool ba = eval_bool_operand(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
+            bool bb = eval_bool_operand(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
+            bool bc = eval_bool_operand(terms, lcs, lc_cache, op.c_lc, fields, bools, n, w);
             bools[(size_t)op.out_leaf * n + w] = (uint8_t)(ba ? bb : bc);
         } else if (op.kind == 3 || op.kind == 4 || op.kind == 5 || op.kind == 8 || op.kind == 9) {
-            bool ba = eval_bool_operand(terms, lcs, op.a_lc, fields, bools, n, w);
-            bool bb = eval_bool_operand(terms, lcs, op.b_lc, fields, bools, n, w);
+            bool ba = eval_bool_operand(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
+            bool bb = eval_bool_operand(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
             bool res;
             if (op.kind == 3) res = ba && bb;
             else if (op.kind == 4) res = ba || bb;
@@ -446,12 +494,12 @@ __global__ void witness_kernel(const GpuOp* ops, uint32_t nops,
             else res = !(ba || bb);
             bools[(size_t)op.out_leaf * n + w] = (uint8_t)res;
         } else if (op.kind == 6) { // field_neq -> bool output
-            Fe a = lc_eval(terms, lcs, op.a_lc, fields, bools, n, w);
-            Fe b = lc_eval(terms, lcs, op.b_lc, fields, bools, n, w);
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
+            Fe b = lc_eval(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
             bools[(size_t)op.out_leaf * n + w] = (uint8_t)(fe_eq(a, b) ? 0 : 1);
         } else if (op.kind == 10) { // udivbit -> bool output
-            Fe a = lc_eval(terms, lcs, op.a_lc, fields, bools, n, w);
-            Fe b = lc_eval(terms, lcs, op.b_lc, fields, bools, n, w);
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
+            Fe b = lc_eval(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
             Fe na = from_mont(a);
             Fe nb = from_mont(b);
             uint32_t A[4] = {na.w[0], na.w[1], na.w[2], na.w[3]};
@@ -718,7 +766,11 @@ extern "C" void* gpu_worker_create(const GpuOp* ops, uint32_t nops,
     size_t bool_bytes = (size_t)bool_count * (size_t)batch;
     e = cudaMalloc(&w->d_bools, bool_bytes ? bool_bytes : 1);
     if (e != cudaSuccess) { set_err("cudaMalloc bools", e); delete w; return nullptr; }
-    e = cudaMalloc(&w->d_tree, (size_t)w->num_nodes * batch * 32);
+    // Reuse the tree buffer as the per-witness LC result cache during witness
+    // generation, then overwrite it with Merkle internal nodes afterwards.
+    uint32_t tree_slots = w->num_nodes > nlcs ? w->num_nodes : nlcs;
+    if (tree_slots == 0) tree_slots = 1;
+    e = cudaMalloc(&w->d_tree, (size_t)tree_slots * batch * 32);
     if (e != cudaSuccess) { set_err("cudaMalloc tree", e); delete w; return nullptr; }
     e = cudaMalloc(&w->d_counters, (size_t)batch * sizeof(uint64_t));
     if (e != cudaSuccess) { set_err("cudaMalloc counters", e); delete w; return nullptr; }
@@ -747,14 +799,24 @@ extern "C" void gpu_worker_destroy(void* p) {
     delete w;
 }
 
-extern "C" int gpu_worker_run(void* p, const uint8_t* pub_bools, const uint64_t* pub_fields,
-                              const uint64_t* counters, uint32_t n, uint64_t target,
-                              uint32_t generation, int verify_mode,
-                              uint64_t* out_proof_targets, uint64_t* out_leaves_mont,
-                              uint32_t* out_hit_count, GpuHit* out_hits) {
+static int gpu_worker_run_impl(void* p, const uint8_t* pub_bools, const uint64_t* pub_fields,
+                               const uint64_t* counters, uint32_t n, uint64_t target,
+                               uint32_t generation, int verify_mode,
+                               uint64_t* out_proof_targets, uint64_t* out_leaves_mont,
+                               uint32_t* out_hit_count, GpuHit* out_hits,
+                               uint64_t* out_profile_ns) {
     GpuWorkerC* w = (GpuWorkerC*)p;
     if (n == 0 || n > w->batch) { snprintf(g_last_error, sizeof(g_last_error), "invalid batch"); return 1; }
     cudaError_t e;
+    int prof = out_profile_ns != nullptr;
+    cudaEvent_t ev[7];
+    if (prof) {
+        for (int i=0;i<7;i++) {
+            e = cudaEventCreate(&ev[i]);
+            if (e != cudaSuccess) { set_err("profile event create", e); return 1; }
+        }
+        cudaEventRecord(ev[0]);
+    }
     size_t pub_bool_bytes = (size_t)w->public_bool_count * (size_t)n;
     if (pub_bool_bytes > 0) {
         e = cudaMemcpy(w->d_bools, pub_bools, pub_bool_bytes, cudaMemcpyHostToDevice);
@@ -769,11 +831,14 @@ extern "C" int gpu_worker_run(void* p, const uint8_t* pub_bools, const uint64_t*
     if (e != cudaSuccess) { set_err("copy counters", e); return 4; }
     e = cudaMemset(w->d_hit_count, 0, sizeof(uint32_t));
     if (e != cudaSuccess) { set_err("memset hit_count", e); return 5; }
+    if (prof) cudaEventRecord(ev[1]);
 
     uint32_t blocks = (n + 63u) / 64u;
+    Fe* lc_cache = (Fe*)w->d_tree;
     witness_kernel<<<blocks, 64>>>(w->d_ops, w->nops, w->d_terms, w->d_lcs,
-                                   w->d_bitouts, w->d_fields, w->d_bools, n);
+                                   w->d_bitouts, lc_cache, w->d_fields, w->d_bools, n);
     e = cudaGetLastError(); if (e != cudaSuccess) { set_err("witness_kernel", e); return 6; }
+    if (prof) cudaEventRecord(ev[2]);
 
     if (verify_mode && out_leaves_mont) {
         size_t vbytes = (size_t)w->raw_leaves * (size_t)n * sizeof(Fe);
@@ -792,6 +857,7 @@ extern "C" int gpu_worker_run(void* p, const uint8_t* pub_bools, const uint64_t*
         if (e != cudaSuccess) { set_err("copy leaves back", e); cudaFree(d_verify); return 9; }
         cudaFree(d_verify);
     }
+    if (prof) cudaEventRecord(ev[3]);
 
     // Fused leaf hashing + bottom parent level; padded leaves use ZERO_LEAF_HASH.
     uint32_t bottom_start = (w->num_nodes - 1u) / 8u;
@@ -804,6 +870,7 @@ extern "C" int gpu_worker_run(void* p, const uint8_t* pub_bools, const uint64_t*
                                          w->d_tree, n, w->raw_leaves, w->num_nodes,
                                          bottom_start, bottom_count);
     e = cudaGetLastError(); if (e != cudaSuccess) { set_err("bottom_hash_kernel", e); return 10; }
+    if (prof) cudaEventRecord(ev[4]);
 
     uint32_t start_index = bottom_start;
     while (start_index > 0) {
@@ -817,12 +884,14 @@ extern "C" int gpu_worker_run(void* p, const uint8_t* pub_bools, const uint64_t*
         e = cudaGetLastError(); if (e != cudaSuccess) { set_err("parent_hash_kernel", e); return 11; }
         start_index = start;
     }
+    if (prof) cudaEventRecord(ev[5]);
 
     uint32_t fblocks = (n + 63u) / 64u;
     finalize_kernel<<<fblocks, 64>>>(w->d_tree, w->d_counters, n, target, generation,
                                      verify_mode ? w->d_proof_targets : nullptr,
                                      w->d_hit_count, w->d_hits, w->padding_depth);
     e = cudaGetLastError(); if (e != cudaSuccess) { set_err("finalize_kernel", e); return 12; }
+    if (prof) cudaEventRecord(ev[6]);
     e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { set_err("cudaDeviceSynchronize", e); return 13; }
 
@@ -838,7 +907,37 @@ extern "C" int gpu_worker_run(void* p, const uint8_t* pub_bools, const uint64_t*
         e = cudaMemcpy(out_hits, w->d_hits, 64 * sizeof(GpuHit), cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) { set_err("copy hits", e); return 16; }
     }
+    if (prof) {
+        int pairs[7][2] = {{0,1},{1,2},{2,3},{3,4},{4,5},{5,6},{0,6}};
+        for (int i=0;i<7;i++) {
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev[pairs[i][0]], ev[pairs[i][1]]);
+            out_profile_ns[i] = (uint64_t)(ms * 1e6f);
+        }
+        for (int i=0;i<7;i++) cudaEventDestroy(ev[i]);
+    }
     return 0;
+}
+
+extern "C" int gpu_worker_run(void* p, const uint8_t* pub_bools, const uint64_t* pub_fields,
+                              const uint64_t* counters, uint32_t n, uint64_t target,
+                              uint32_t generation, int verify_mode,
+                              uint64_t* out_proof_targets, uint64_t* out_leaves_mont,
+                              uint32_t* out_hit_count, GpuHit* out_hits) {
+    return gpu_worker_run_impl(p, pub_bools, pub_fields, counters, n, target, generation,
+                               verify_mode, out_proof_targets, out_leaves_mont,
+                               out_hit_count, out_hits, nullptr);
+}
+
+extern "C" int gpu_worker_run_profiled(void* p, const uint8_t* pub_bools, const uint64_t* pub_fields,
+                                       const uint64_t* counters, uint32_t n, uint64_t target,
+                                       uint32_t generation, int verify_mode,
+                                       uint64_t* out_proof_targets, uint64_t* out_leaves_mont,
+                                       uint32_t* out_hit_count, GpuHit* out_hits,
+                                       uint64_t* out_profile_ns) {
+    return gpu_worker_run_impl(p, pub_bools, pub_fields, counters, n, target, generation,
+                               verify_mode, out_proof_targets, out_leaves_mont,
+                               out_hit_count, out_hits, out_profile_ns);
 }
 
 extern "C" int gpu_selftest_pow2(const uint64_t* vals, uint32_t nvals,

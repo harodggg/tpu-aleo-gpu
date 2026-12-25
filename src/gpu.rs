@@ -45,7 +45,26 @@ type RunFn = unsafe extern "C" fn(
     *mut u32,
     *mut GpuHit,
 ) -> c_int;
+type RunProfiledFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    *const u64,
+    *const u64,
+    u32,
+    u64,
+    u32,
+    c_int,
+    *mut u64,
+    *mut u64,
+    *mut u32,
+    *mut GpuHit,
+    *mut u64,
+) -> c_int;
 type ErrorFn = unsafe extern "C" fn() -> *const c_char;
+
+/// Phase timings returned by `GpuWorker::run_profiled`, in nanoseconds:
+/// `[h2d, witness, materialize, bottom_hash, parent_hash, finalize, total]`.
+pub type PhaseProfile = [u64; 7];
 
 /// Split, compact public leaves for a batch of witnesses:
 /// - `bools`: `[public_bool_count * n]` uint8 values (0/1), bool-major.
@@ -60,6 +79,7 @@ pub struct GpuWorker {
     worker: *mut c_void,
     destroy: DestroyFn,
     run: RunFn,
+    run_profiled: RunProfiledFn,
     last_error: ErrorFn,
     pub batch: u32,
     pub public_len: u32,
@@ -82,15 +102,19 @@ impl GpuWorker {
             let create: CreateFn = *lib.get(b"gpu_worker_create\0")?;
             let destroy: DestroyFn = *lib.get(b"gpu_worker_destroy\0")?;
             let run: RunFn = *lib.get(b"gpu_worker_run\0")?;
+            let run_profiled: RunProfiledFn = *lib.get(b"gpu_worker_run_profiled\0")?;
             let last_error: ErrorFn = *lib.get(b"gpu_last_error\0")?;
             // Adaptive batch size: compact bool leaves + field leaves + internal
             // Merkle tree nodes (leaf hashes are fused into bottom_hash_kernel).
             // Keep ~18GiB budget so large epochs still fit on a 24GB RTX 4090.
             let max_leaves = program.padded_leaves;
             let num_nodes = (max_leaves - 1) / 7;
+            // The tree buffer also serves as the temporary LC result cache during
+            // witness generation, so it must hold max(num_nodes, lc_count) slots.
+            let tree_slots = num_nodes.max(program.lcs.len() as u32);
             let per_witness = (program.field_count as u64) * 32
                 + (program.bool_count as u64)
-                + (num_nodes as u64) * 32;
+                + (tree_slots as u64) * 32;
             let budget: u64 = 18u64 * 1024 * 1024 * 1024;
             let mut eff_batch = batch.min((budget / per_witness.max(1)).max(1) as u32);
             if eff_batch > 64 {
@@ -141,6 +165,7 @@ impl GpuWorker {
                 worker,
                 destroy,
                 run,
+                run_profiled,
                 last_error,
                 batch: eff_batch,
                 public_len: program.public_len,
@@ -234,6 +259,39 @@ impl GpuWorker {
         generation: u32,
         verify_mode: bool,
     ) -> Result<RunResult> {
+        self.run_with_profile(pub_leaves, counters, target, generation, verify_mode, std::ptr::null_mut())
+    }
+
+    /// Same as `run`, additionally returning per-phase CUDA event timings.
+    pub fn run_profiled(
+        &self,
+        pub_leaves: &PackedPublicLeaves,
+        counters: &[u64],
+        target: u64,
+        generation: u32,
+        verify_mode: bool,
+    ) -> Result<(RunResult, PhaseProfile)> {
+        let mut profile = [0u64; 7];
+        let res = self.run_with_profile(
+            pub_leaves,
+            counters,
+            target,
+            generation,
+            verify_mode,
+            profile.as_mut_ptr(),
+        )?;
+        Ok((res, profile))
+    }
+
+    fn run_with_profile(
+        &self,
+        pub_leaves: &PackedPublicLeaves,
+        counters: &[u64],
+        target: u64,
+        generation: u32,
+        verify_mode: bool,
+        profile_ptr: *mut u64,
+    ) -> Result<RunResult> {
         let n = counters.len() as u32;
         if n == 0 || n > self.batch {
             return Err(anyhow!("invalid batch n={} max={}", n, self.batch));
@@ -264,28 +322,54 @@ impl GpuWorker {
         let mut hit_count: u32 = 0;
         let mut hits = vec![GpuHit::default(); 64];
         let rc = unsafe {
-            (self.run)(
-                self.worker,
-                if need_bools > 0 {
-                    pub_leaves.bools.as_ptr()
-                } else {
-                    std::ptr::null()
-                },
-                if need_fields > 0 {
-                    pub_leaves.fields.as_ptr()
-                } else {
-                    std::ptr::null()
-                },
-                counters.as_ptr(),
-                n,
-                target,
-                generation,
-                verify_mode as c_int,
-                if verify_mode { proof_targets.as_mut_ptr() } else { std::ptr::null_mut() },
-                if verify_mode { leaves_out.as_mut_ptr() } else { std::ptr::null_mut() },
-                &mut hit_count,
-                hits.as_mut_ptr(),
-            )
+            if profile_ptr.is_null() {
+                (self.run)(
+                    self.worker,
+                    if need_bools > 0 {
+                        pub_leaves.bools.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if need_fields > 0 {
+                        pub_leaves.fields.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    counters.as_ptr(),
+                    n,
+                    target,
+                    generation,
+                    verify_mode as c_int,
+                    if verify_mode { proof_targets.as_mut_ptr() } else { std::ptr::null_mut() },
+                    if verify_mode { leaves_out.as_mut_ptr() } else { std::ptr::null_mut() },
+                    &mut hit_count,
+                    hits.as_mut_ptr(),
+                )
+            } else {
+                (self.run_profiled)(
+                    self.worker,
+                    if need_bools > 0 {
+                        pub_leaves.bools.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if need_fields > 0 {
+                        pub_leaves.fields.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    counters.as_ptr(),
+                    n,
+                    target,
+                    generation,
+                    verify_mode as c_int,
+                    if verify_mode { proof_targets.as_mut_ptr() } else { std::ptr::null_mut() },
+                    if verify_mode { leaves_out.as_mut_ptr() } else { std::ptr::null_mut() },
+                    &mut hit_count,
+                    hits.as_mut_ptr(),
+                    profile_ptr,
+                )
+            }
         };
         if rc != 0 {
             return Err(anyhow!("gpu_worker_run failed rc={}: {}", rc, self.err()));

@@ -23,6 +23,11 @@ pub struct GpuTerm {
 pub const NO_LC: u32 = u32::MAX;
 pub const BOOL_FLAG: u32 = 0x8000_0000;
 pub const DIRECT_BOOL_FLAG: u32 = 0x4000_0000;
+/// LC operand flags for the per-witness LC result cache (stored in the
+/// Merkle tree scratch buffer before hashing starts).
+pub const CACHE_STORE_FLAG: u32 = 0x2000_0000;
+pub const CACHE_LOAD_FLAG: u32 = 0x1000_0000;
+pub const LC_ID_MASK: u32 = 0x0fff_ffff;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -659,6 +664,37 @@ impl Trace {
             ops[op_idx].out_start = bit_outs.len() as u32;
             ops[op_idx].out_count = bits.len() as u32;
             bit_outs.extend(bits);
+        }
+
+        // Mark repeated LC references: the first reference evaluates the LC and
+        // stores the result in the scratch LC cache; later references load it.
+        // Leaves are immutable after their producing op, so this is exact.
+        let is_lc_ref = |id: u32| id != NO_LC && (id & DIRECT_BOOL_FLAG) == 0;
+        let mut lc_uses = vec![0u32; lcs.len()];
+        for op in &ops {
+            for id in [op.a_lc, op.b_lc, op.c_lc] {
+                if is_lc_ref(id) {
+                    lc_uses[id as usize] += 1;
+                }
+            }
+        }
+        let mut lc_seen = vec![0u32; lcs.len()];
+        for op in &mut ops {
+            for slot in [&mut op.a_lc, &mut op.b_lc, &mut op.c_lc] {
+                let id = *slot;
+                if is_lc_ref(id) {
+                    let idx = id as usize;
+                    if lc_uses[idx] > 1 {
+                        let flag = if lc_seen[idx] == 0 {
+                            CACHE_STORE_FLAG
+                        } else {
+                            CACHE_LOAD_FLAG
+                        };
+                        *slot = id | flag;
+                        lc_seen[idx] += 1;
+                    }
+                }
+            }
         }
 
         Ok(CompiledProgram {

@@ -40,6 +40,8 @@ enum Cmd {
         batch: u32,
         #[arg(long, default_value_t = 10)]
         iters: u32,
+        #[arg(long, default_value_t = false)]
+        profile: bool,
     },
     /// Verify GPU leaves + proof_target for a real epoch_hash/address/counter against snarkVM trace.
     VerifyEpoch {
@@ -91,7 +93,9 @@ fn main() -> Result<()> {
     let args = Args::parse();
     match args.cmd {
         Cmd::VerifyTrace { trace, expected, batch } => cmd_verify_trace(&trace, &expected, batch),
-        Cmd::BenchTrace { trace, batch, iters } => cmd_bench_trace(&trace, batch, iters),
+        Cmd::BenchTrace { trace, batch, iters, profile } => {
+            cmd_bench_trace(&trace, batch, iters, profile)
+        }
         Cmd::VerifyEpoch { epoch_hash, address, counter } => {
             #[cfg(feature = "full")]
             {
@@ -260,7 +264,7 @@ fn cmd_verify_trace(trace_path: &PathBuf, expected_path: &PathBuf, batch: u32) -
     Ok(())
 }
 
-fn cmd_bench_trace(trace_path: &PathBuf, batch: u32, iters: u32) -> Result<()> {
+fn cmd_bench_trace(trace_path: &PathBuf, batch: u32, iters: u32, profile: bool) -> Result<()> {
     let trace = Trace::parse(trace_path)?;
     let program = trace.compile()?;
     info!(
@@ -290,8 +294,16 @@ fn cmd_bench_trace(trace_path: &PathBuf, batch: u32, iters: u32) -> Result<()> {
     let _ = worker.run(&pub_leaves, &counters, u64::MAX, 0, false)?;
     info!("warmup done in {:.3}s", t0.elapsed().as_secs_f64());
     let start = Instant::now();
+    let mut profile_sum = [0u64; 7];
     for _ in 0..iters.max(1) {
-        let _ = worker.run(&pub_leaves, &counters, u64::MAX, 0, false)?;
+        if profile {
+            let (_, p) = worker.run_profiled(&pub_leaves, &counters, u64::MAX, 0, false)?;
+            for i in 0..7 {
+                profile_sum[i] += p[i];
+            }
+        } else {
+            let _ = worker.run(&pub_leaves, &counters, u64::MAX, 0, false)?;
+        }
     }
     let elapsed = start.elapsed().as_secs_f64();
     let proofs = (eff_batch as f64) * (iters.max(1) as f64);
@@ -301,5 +313,20 @@ fn cmd_bench_trace(trace_path: &PathBuf, batch: u32, iters: u32) -> Result<()> {
         elapsed,
         proofs / elapsed
     );
+    if profile {
+        let names = [
+            "h2d",
+            "witness",
+            "materialize",
+            "bottom_hash",
+            "parent_hash",
+            "finalize",
+            "total_event",
+        ];
+        let denom = (iters.max(1) as f64) * 1e6;
+        for i in 0..7 {
+            info!("PROFILE {} avg_ms={:.3}", names[i], profile_sum[i] as f64 / denom);
+        }
+    }
     Ok(())
 }

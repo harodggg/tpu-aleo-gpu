@@ -187,6 +187,58 @@ rather than witness CIOS, which is the target of P4/P5.
 Next bottlenecks: P4 occupancy / per-witness parallelism and P5 Keccak/SHA3 optimization
 for Merkle parent levels, then P6 host packing/H2D overlap.
 
+## Optimization M4 (P4 profiling + LC result cache + latency/layout tuning)
+
+Phase profiling (`bench-trace --profile`) uses CUDA events around H2D, witness,
+bottom_hash, parent_hash, and finalize. Baseline profile before this round
+(`logs/profile-p4-before-cache.log`):
+
+| Batch | witness | bottom_hash | parent_hash | total_event |
+| ---: | ---: | ---: | ---: | ---: |
+| 4096 | 35.365 ms | 19.683 ms | 2.092 ms | 57.610 ms |
+| 16384 | 37.637 ms | 82.712 ms | 8.852 ms | 130.768 ms |
+| 65536 | 71.873 ms | 348.820 ms | 37.786 ms | 467.559 ms |
+
+Implemented:
+
+- **Per-witness LC result cache without extra VRAM**: CSE already reduced operand LCs to
+  3,127 unique LCs, but the kernel re-evaluated them on every op reference (6,816 runtime
+  LC evaluations on the trace). Compile now marks repeated LC references with
+  `CACHE_STORE_FLAG` / `CACHE_LOAD_FLAG`; the first reference evaluates and stores the
+  LC result, later references load it. The cache lives in `d_tree` while witness
+  generation runs (the tree buffer is reused as scratch and overwritten by
+  `bottom_hash_kernel` afterwards), so VRAM per witness is unchanged. Runtime field
+  `mont_mul` term evaluations drop from 21,360 to 7,140 (~3x) and bool term evaluations
+  from 23,774 to 11,450.
+- **Latency/layout tuning**: added `__restrict__` to kernel tables/outputs and two-term
+  overlapped leaf loads in `lc_eval` (issue both `GpuTerm` leaf loads before consuming
+  either). Block-size sweep at batch 4096: 32 -> ~89.5k, **64 -> ~90.7k (best)**,
+  128 -> ~83.9k, 256 -> ~78.4k proof/s; block 64 is kept.
+- `ptxas` (`logs/ptxas-p4.log`): 0 spills for all kernels; witness kernel 88 regs /
+  128B stack (LC cache + two-term prefetch increased registers from 66 but still fits
+  the batch-65536 occupancy target).
+
+Real RTX 4090 results (`logs/opt-p4-vast4090.log`, `logs/verify-trace-p4.log`,
+`logs/verify-epoch-p4.log`, CUDA 12.4, sm_89):
+
+| Test | M3 | M4 | vs M3 |
+| --- | ---: | ---: | ---: |
+| pow2 selftest (1000 values × k=1..252) | 252,000 pairs, 0 mismatches | **0 mismatches** | — |
+| verify-trace batch 1 / 64 / 4096 | 0 mismatch | **0 mismatch** (30,624 leaves) | — |
+| verify-epoch (real epoch, 31,677 leaves) | 0 mismatch | **0 mismatch** (targets 11712970 all match) | — |
+| bench batch 4096 | 69,412.38 proof/s | **88,192.33 proof/s** | 1.27x |
+| bench batch 8192 | 104,539.01 proof/s | **117,645.99 proof/s** | 1.13x |
+| bench batch 16384 | 128,672.63 proof/s | **136,935.91 proof/s** | 1.06x |
+| bench batch 32768 | 142,417.81 proof/s | **147,237.83 proof/s** | 1.03x |
+| bench batch 65536 | 145,546.41 proof/s | **149,146.00 proof/s** | 1.02x |
+
+Post-P4 profile (`logs/opt-p4-vast4090.log`): at batch 4096 witness is 22.1 ms
+(50%), bottom_hash 19.7 ms (44%), parent_hash 2.1 ms; at batch 65536 bottom_hash is
+352.7 ms (80%), parent_hash 37.5 ms (8%), witness 43.3 ms (10%). This confirms the
+remaining global bottleneck is Merkle/SHA3 (especially `bottom_hash_kernel`), which is
+the P5 target; witness at small batch is still latency-bound because only n/32 warps
+exist and scalar ops cannot productively use a full warp per witness.
+
 ## First-version vast.ai RTX 4090 results (logs in `logs/`)
 
 All tests ran on a vast.ai RTX 4090 24GB (CUDA 12.4, driver 580.126.20).
@@ -226,6 +278,8 @@ Notes:
   run relayed the container's TLS connection through a local TCP relay via an SSH reverse
   tunnel; protocol/TLS still terminated end-to-end between the GPU host and F2Pool.
   For production, use a host/IP with direct F2Pool access or a stable proxy.
-- Default `--batch 4096` is safe (after M2 only ~1.04GiB VRAM) and reaches 69.4k proof/s
-  after M3; `--batch 65536` uses ~16.66GiB VRAM and reaches 145.5k proof/s on RTX 4090.
+- Default `--batch 4096` is safe (after M2 only ~1.04GiB VRAM) and reaches 88.2k proof/s
+  after M4; `--batch 65536` uses ~16.66GiB VRAM and reaches 149.1k proof/s on RTX 4090.
+- `bench-trace --profile` prints per-phase CUDA event timings (H2D / witness / bottom_hash
+  / parent_hash / finalize / total).
 - First version targets only RTX 4090 (`-arch=sm_89`).
