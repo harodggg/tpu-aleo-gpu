@@ -178,6 +178,7 @@ fn op_kind(name: &str) -> Result<u32> {
         "inv" => 11,
         "div" => 12,
         "bool_ternary" => 14,
+        "mac" => 15, // out = a * b + c (used for BHP affine witness gadgets)
         other => bail!("unsupported witness op {}", other),
     })
 }
@@ -639,7 +640,7 @@ impl Trace {
                     let a = intern_field(&op.a, &mut terms, &mut lcs, &mut lc_map)?;
                     (a, NO_LC, NO_LC)
                 }
-                2 => {
+                2 | 15 => {
                     let a = intern_field(&op.a, &mut terms, &mut lcs, &mut lc_map)?;
                     let b = intern_field(&op.b, &mut terms, &mut lcs, &mut lc_map)?;
                     let c = intern_field(&op.c, &mut terms, &mut lcs, &mut lc_map)?;

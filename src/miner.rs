@@ -502,6 +502,13 @@ fn build_epoch_context(
                 bits,
                 samples
             );
+            if missing != 0 {
+                bail!(
+                    "epoch trace has {} untraced private variables (range={}); refusing to mine invalid shares",
+                    missing,
+                    idx_range
+                );
+            }
         }
         let _ = stats;
         trace_from_tape(&tape)?

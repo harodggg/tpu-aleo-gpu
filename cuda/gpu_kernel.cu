@@ -494,6 +494,11 @@ __global__ void witness_kernel(const GpuOp* __restrict__ ops, uint32_t nops,
             Fe b = lc_eval(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
             Fe c = lc_eval(terms, lcs, lc_cache, op.c_lc, fields, bools, n, w);
             fields[(size_t)op.out_leaf * n + w] = fe_is_zero(a) ? c : b;
+        } else if (op.kind == 15) { // mac: a*b + c (BHP affine witness gadgets)
+            Fe a = lc_eval(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
+            Fe b = lc_eval(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);
+            Fe c = lc_eval(terms, lcs, lc_cache, op.c_lc, fields, bools, n, w);
+            fields[(size_t)op.out_leaf * n + w] = fe_add(mont_mul(a, b), c);
         } else if (op.kind == 14) { // bool_ternary: a ? b : c
             bool ba = eval_bool_operand(terms, lcs, lc_cache, op.a_lc, fields, bools, n, w);
             bool bb = eval_bool_operand(terms, lcs, lc_cache, op.b_lc, fields, bools, n, w);

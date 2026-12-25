@@ -20,6 +20,7 @@ use core::{
     fmt,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
+use snarkvm_fields::One;
 use snarkvm_utilities::ToBytes;
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +35,7 @@ thread_local! {
     static ZERO: LinearCombination<Field> = LinearCombination::zero();
     static ONE: LinearCombination<Field> = LinearCombination::one();
     static FAST_ENFORCE_COUNT: Cell<u64> = const { Cell::new(0) };
+    static PENDING_TRACE_VARS: RefCell<Vec<Variable<Field>>> = const { RefCell::new(Vec::new()) };
 }
 
 static FAST_SYNTHESIS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -141,6 +143,17 @@ fn field_hex(value: &Field) -> String {
     out
 }
 
+fn same_private_var(a: &Variable<Field>, b: &Variable<Field>) -> bool {
+    match (a, b) {
+        (Variable::Private(x), Variable::Private(y)) => x.0 == y.0,
+        _ => false,
+    }
+}
+
+fn clear_pending_trace_vars() {
+    PENDING_TRACE_VARS.with(|pending| pending.borrow_mut().clear());
+}
+
 fn record_witness_op(
     op: &'static str,
     out: &Variable<Field>,
@@ -149,6 +162,12 @@ fn record_witness_op(
     c: &LinearCombination<Field>,
     imm: u32,
 ) {
+    if TRACE_TAPE_ACTIVE.load(Ordering::Relaxed) {
+        // An explicit witness op supersedes auto-derivation for this variable.
+        PENDING_TRACE_VARS.with(|pending| {
+            pending.borrow_mut().retain(|v| !same_private_var(v, out));
+        });
+    }
     if TRACE_TAPE_ACTIVE.load(Ordering::Relaxed) && !op.is_empty() {
         if let Ok(mut guard) = TRACE_TAPE.lock() {
             if let Some(tape) = guard.as_mut() {
@@ -167,6 +186,55 @@ fn record_witness_op(
                 });
             }
         }
+    }
+}
+
+/// Derive a witness op for private variables created by raw `witness!`/`new_witness`
+/// calls (e.g. inside BHP hasher gadgets) from the constraint that defines them:
+///   - out in C with coefficient +1: `A * B == out + rest` => `mac(out = A*B - rest)`
+///   - out in A/B with coefficient +1: `out * D == N`     => `div(out = N/D)`
+/// The constraint is consumed by the immediate `enforce` after the witness allocation.
+fn auto_trace_pending_vars(
+    a: &LinearCombination<Field>,
+    b: &LinearCombination<Field>,
+    c: &LinearCombination<Field>,
+) {
+    if !TRACE_TAPE_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let pending = PENDING_TRACE_VARS.with(|p| p.borrow().clone());
+    if pending.is_empty() {
+        return;
+    }
+    let one = Field::one();
+    let find_coeff = |lc: &LinearCombination<Field>, var: &Variable<Field>| -> Option<Field> {
+        lc.terms_iter().find_map(|(v, coeff)| if same_private_var(v, var) { Some(*coeff) } else { None })
+    };
+    for var in pending {
+        let ca = find_coeff(a, &var);
+        let cb = find_coeff(b, &var);
+        let cc = find_coeff(c, &var);
+        let occurrences = ca.is_some() as u8 + cb.is_some() as u8 + cc.is_some() as u8;
+        if occurrences != 1 {
+            continue;
+        }
+        let coeff = ca.or(cb).or(cc).unwrap();
+        if coeff != one {
+            continue;
+        }
+        let out_lc = LinearCombination::from(var.clone());
+        if cc.is_some() {
+            let rest = c.clone() - var.clone();
+            let neg_rest = -rest;
+            record_witness_op("mac", &var, a, b, &neg_rest, 0);
+        } else if cb.is_some() {
+            // A * out == C
+            record_witness_op("div", &var, c, a, &out_lc, 0);
+        } else {
+            // out * B == C
+            record_witness_op("div", &var, c, b, &out_lc, 0);
+        }
+        PENDING_TRACE_VARS.with(|p| p.borrow_mut().retain(|v| !same_private_var(v, &var)));
     }
 }
 
@@ -205,6 +273,7 @@ fn reset_trace_stats() {
     TRACE_CONSTANTS.store(0, Ordering::SeqCst);
     TRACE_PUBLIC.store(0, Ordering::SeqCst);
     TRACE_PRIVATE.store(0, Ordering::SeqCst);
+    clear_pending_trace_vars();
 }
 
 fn snapshot_trace_stats() -> SynthesisTraceStats {
@@ -287,6 +356,7 @@ impl fmt::Display for SynthesisTraceStats {
 struct TraceGuard;
 impl Drop for TraceGuard {
     fn drop(&mut self) {
+        clear_pending_trace_vars();
         TRACE_ENABLED.store(false, Ordering::SeqCst);
         TRACE_TAPE_ACTIVE.store(false, Ordering::SeqCst);
     }
@@ -402,6 +472,9 @@ impl Environment for Circuit {
                                     scope,
                                 });
                             }
+                        }
+                        if matches!(mode, Mode::Private) {
+                            PENDING_TRACE_VARS.with(|pending| pending.borrow_mut().push(variable.clone()));
                         }
                     }
                     return variable;
@@ -520,6 +593,7 @@ impl Environment for Circuit {
                     LinearCombination<Self::BaseField>,
                     LinearCombination<Self::BaseField>,
                 ) = (a.into(), b.into(), c.into());
+                auto_trace_pending_vars(&a, &b, &c);
                 let ta = a.num_terms() as u64;
                 let tb = b.num_terms() as u64;
                 let tc = c.num_terms() as u64;
