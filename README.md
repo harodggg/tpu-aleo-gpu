@@ -142,6 +142,51 @@ Next bottlenecks: P3 pow2-coefficient fast multiply (most LC terms and mul ops s
 full Montgomery CIOS), P4 occupancy / multi-thread per witness if larger batch is capped,
 and P5 Keccak/SHA3 optimization for Merkle parent levels.
 
+## Optimization M3 (P3 pow2 coefficients + boolean-term coefficient select)
+
+Implemented:
+
+- `GpuTerm.kind` layout extended: bits 0..1 = coefficient kind (`0:+1`, `1:-1`,
+  `2:general`, `3:power-of-two`), bits 2..9 = pow2 exponent `k`, bit 31 = bool leaf.
+  `c` still stores the precomputed Montgomery coefficient for general/pow2 terms.
+- **Boolean LC terms no longer use `mont_mul`**: the leaf value is `0` or
+  `one_mont = R`, so when the bool byte is `0` the term is skipped, and when it is `1`
+  the term is simply `one_mont` (for `+1`/`-1`) or the precomputed coefficient `c`
+  (since `mont_mul(R, c) == c`). This removes full CIOS from **11,107 bool terms**
+  (including all 9,230 bool pow2 terms) on the trace.
+- **Field pow2 terms** use exact modular doubling `mul_pow2_double(Fe, k)` (k times
+  `fe_double`, exploiting `p < 2^253` so doubling never overflows 8 limbs) for
+  `k <= 24`; larger exponents fall back to `mont_mul(v, c)`. On the trace, 152 of 162
+  field pow2 terms use doubling (mostly `k=16`), 10 fall back.
+- Added `selftest-pow2` command + CUDA `pow2_selftest_kernel`:
+  1000 deterministic field values × `k=1..252` compare `mul_pow2_double` against
+  `mont_mul(v, to_mont(2^k))`: **252,000 pairs, 0 mismatches**.
+- Term-level full `mont_mul` count drops from 18,409 to **7,150** (~2.6x fewer;
+  remaining are 7,140 field general + 10 large-k field pow2; plus 2,932 mul ops).
+- ptxas on the P3 build: 0 spills for all kernels; witness kernel 66 regs / 128B stack,
+  `pow2_selftest_kernel` 52 regs.
+
+Real RTX 4090 results (`logs/opt-p3-vast4090.log`, `logs/verify-trace-p3.log`,
+`logs/verify-epoch-p3.log`, CUDA 12.4, sm_89):
+
+| Test | M2 | P3 | vs M2 |
+| --- | ---: | ---: | ---: |
+| pow2 selftest (1000 values × k=1..252) | — | **252,000 pairs, 0 mismatches** | — |
+| verify-trace batch 1 / 64 / 4096 | 0 mismatch | **0 mismatch** (30,624 leaves) | — |
+| verify-epoch (real epoch, 31,677 leaves) | 0 mismatch | **0 mismatch** (targets 11712970 all match) | — |
+| bench batch 4096 | 57,316.61 proof/s | **69,412.38 proof/s** | 1.21x |
+| bench batch 8192 | 91,023.15 proof/s | **104,539.01 proof/s** | 1.15x |
+| bench batch 16384 | 121,098.94 proof/s | **128,672.63 proof/s** | 1.06x |
+| bench batch 32768 | 137,716.29 proof/s | **142,417.81 proof/s** | 1.03x |
+| bench batch 65536 | 144,531.83 proof/s | **145,546.41 proof/s** | 1.01x |
+
+At the default batch 4096 P3 gives a clear arithmetic win (69.4k proof/s, 7.83x the
+original baseline); at large batches the kernel is now dominated by memory/Merkle/occupancy
+rather than witness CIOS, which is the target of P4/P5.
+
+Next bottlenecks: P4 occupancy / per-witness parallelism and P5 Keccak/SHA3 optimization
+for Merkle parent levels, then P6 host packing/H2D overlap.
+
 ## First-version vast.ai RTX 4090 results (logs in `logs/`)
 
 All tests ran on a vast.ai RTX 4090 24GB (CUDA 12.4, driver 580.126.20).
@@ -181,6 +226,6 @@ Notes:
   run relayed the container's TLS connection through a local TCP relay via an SSH reverse
   tunnel; protocol/TLS still terminated end-to-end between the GPU host and F2Pool.
   For production, use a host/IP with direct F2Pool access or a stable proxy.
-- Default `--batch 4096` is safe (after M2 only ~1.04GiB VRAM); `--batch 65536` uses
-  ~16.66GiB VRAM and reaches 144.5k proof/s on RTX 4090.
+- Default `--batch 4096` is safe (after M2 only ~1.04GiB VRAM) and reaches 69.4k proof/s
+  after M3; `--batch 65536` uses ~16.66GiB VRAM and reaches 145.5k proof/s on RTX 4090.
 - First version targets only RTX 4090 (`-arch=sm_89`).

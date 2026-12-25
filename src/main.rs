@@ -61,6 +61,8 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         counter: u64,
     },
+    /// Run GPU pow2 coefficient multiplication self-test against mont_mul.
+    SelftestPow2,
     /// Run the F2Pool miner (worker name must contain "gpu", e.g. account.gpu).
     Mine {
         #[arg(long, default_value = "stratum+ssl://aleo.f2pool.com:4420")]
@@ -112,6 +114,7 @@ fn main() -> Result<()> {
                 bail!("built without `full` feature")
             }
         }
+        Cmd::SelftestPow2 => cmd_selftest_pow2(),
         Cmd::Mine { pool, worker, batch, report_secs, trace, max_runtime_secs } => {
             #[cfg(feature = "full")]
             {
@@ -124,6 +127,16 @@ fn main() -> Result<()> {
             }
         }
     }
+}
+
+fn cmd_selftest_pow2() -> Result<()> {
+    let (tested, mismatches) = gpu::selftest_pow2()?;
+    info!("POW2 SELFTEST tested={} mismatches={}", tested, mismatches);
+    if tested == 0 || mismatches != 0 {
+        bail!("pow2 selftest failed: tested={} mismatches={}", tested, mismatches);
+    }
+    info!("POW2 SELFTEST OK: modular doubling k=1..252 matches mont_mul");
+    Ok(())
 }
 
 fn cmd_verify_trace(trace_path: &PathBuf, expected_path: &PathBuf, batch: u32) -> Result<()> {

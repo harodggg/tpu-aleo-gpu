@@ -140,6 +140,23 @@ pub fn bool_from_normal_limbs(limbs: &[u64; 4]) -> Option<u8> {
     }
 }
 
+/// If `v` is a power of two (2^k, k >= 1), return k. Used to mark terms so
+/// the GPU can use modular doubling instead of full Montgomery CIOS.
+fn pow2_exponent(v: &BigUint) -> Option<u32> {
+    let bytes = v.to_bytes_le();
+    let mut found: Option<u32> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0 {
+            continue;
+        }
+        if b.count_ones() != 1 || found.is_some() {
+            return None;
+        }
+        found = Some((i as u32) * 8 + b.trailing_zeros());
+    }
+    found
+}
+
 fn op_kind(name: &str) -> Result<u32> {
     Ok(match name {
         "mul" => 0,
@@ -234,15 +251,23 @@ fn intern_lc(
         } else {
             (desc, false)
         };
-        let coeff_kind = if *coeff == BigUint::from(1u32) {
-            0u32
+        // kind layout: bits 0..1 = coefficient kind (0:+1, 1:-1, 2:general,
+        // 3:power-of-two), bits 2..9 = pow2 exponent k, bit 31 = boolean leaf.
+        // c stores the Montgomery coefficient for both general and pow2 terms
+        // (pow2 terms keep it for the large-k fallback and direct bool select).
+        let (coeff_kind, pow2_k) = if *coeff == BigUint::from(1u32) {
+            (0u32, 0u32)
         } else if *coeff == *p_minus_one {
-            1u32
+            (1u32, 0u32)
+        } else if let Some(k) = pow2_exponent(coeff) {
+            (3u32, k)
         } else {
-            2u32
+            (2u32, 0u32)
         };
-        let kind = if is_bool { coeff_kind | BOOL_FLAG } else { coeff_kind };
-        let c = if coeff_kind == 2 { to_mont_limbs(coeff) } else { [0; 4] };
+        let kind = coeff_kind
+            | (pow2_k << 2)
+            | if is_bool { BOOL_FLAG } else { 0 };
+        let c = if coeff_kind >= 2 { to_mont_limbs(coeff) } else { [0; 4] };
         terms.push(GpuTerm { leaf: storage_leaf, kind, c });
     }
     let len = terms.len() as u32 - start;

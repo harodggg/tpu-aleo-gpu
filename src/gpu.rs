@@ -313,3 +313,61 @@ pub struct RunResult {
     pub hit_count: u32,
     pub hits: Vec<GpuHit>,
 }
+
+/// GPU self-test: compare `mul_pow2_double(v, k)` against
+/// `mont_mul(v, to_mont(2^k))` for 1000 deterministic field values and
+/// every k in 1..=252. Returns `(tested_pairs, mismatches)`.
+pub fn selftest_pow2() -> Result<(u32, u32)> {
+    let lib_path = std::env::var("ALEO_GPU_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./libgpu_kernel.so"));
+    let lib = unsafe { Library::new(&lib_path) }
+        .with_context(|| format!("load CUDA library {}", lib_path.display()))?;
+    unsafe {
+        let f: unsafe extern "C" fn(
+            *const u64,
+            u32,
+            *const u64,
+            u32,
+            *mut u32,
+            *mut u32,
+        ) -> c_int = *lib.get(b"gpu_selftest_pow2\0")?;
+        let err_fn: unsafe extern "C" fn() -> *const c_char = *lib.get(b"gpu_last_error\0")?;
+
+        use num_bigint::BigUint;
+        let p = crate::trace::p_big();
+        let mut x = BigUint::from(0x9E37_79B9_7F4A_7C15u64);
+        let mul = BigUint::from(6364136223846793005u64);
+        let add = BigUint::from(1442695040888963407u64);
+        let mut vals = Vec::with_capacity(1000 * 4);
+        for _ in 0..1000 {
+            x = (x * &mul + &add) % &p;
+            vals.extend_from_slice(&crate::trace::bigint_to_limbs(&x));
+        }
+        let mut coeffs = Vec::with_capacity(252 * 4);
+        for k in 1..=252u32 {
+            let v = BigUint::from(1u32) << k;
+            coeffs.extend_from_slice(&crate::trace::to_mont_limbs(&v));
+        }
+        let mut tested = 0u32;
+        let mut mismatches = 0u32;
+        let rc = f(
+            vals.as_ptr(),
+            1000,
+            coeffs.as_ptr(),
+            252,
+            &mut tested,
+            &mut mismatches,
+        );
+        if rc != 0 {
+            let p = err_fn();
+            let msg = if p.is_null() {
+                "unknown CUDA error".to_string()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().to_string()
+            };
+            bail!("gpu_selftest_pow2 failed rc={}: {}", rc, msg);
+        }
+        Ok((tested, mismatches))
+    }
+}

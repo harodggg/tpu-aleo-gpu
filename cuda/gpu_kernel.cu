@@ -34,6 +34,9 @@ struct GpuHit { uint32_t generation; uint32_t _pad; uint64_t counter; uint64_t p
 #define BOOL_FLAG 0x80000000u
 #define DIRECT_BOOL_FLAG 0x40000000u
 #define INDEX_MASK 0x3fffffffu
+// Repeated modular doubling is cheaper than full Montgomery CIOS only for
+// small exponents; larger pow2 coefficients use the precomputed Montgomery c.
+#define POW2_DOUBLE_MAX 24u
 
 __device__ __constant__ uint32_t MODV[NL] = {
     0x00000001u, 0x0a118000u, 0xd0000001u, 0x59aa76feu,
@@ -77,6 +80,27 @@ __device__ __forceinline__ Fe fe_add(const Fe& a, const Fe& b) {
     }
     if (carry || fe_ge_p(r)) r = fe_sub_p(r);
     return r;
+}
+
+// Exact doubling mod p for canonical Fe inputs (< p). Since p < 2^253, 2*a
+// fits in 256 bits and never overflows the 8-limb representation.
+__device__ __forceinline__ Fe fe_double(const Fe& a) {
+    Fe r; uint32_t carry = 0;
+    #pragma unroll
+    for (int i=0;i<NL;i++) {
+        uint32_t next = a.w[i] >> 31;
+        r.w[i] = (a.w[i] << 1) | carry;
+        carry = next;
+    }
+    if (fe_ge_p(r)) r = fe_sub_p(r);
+    return r;
+}
+
+// Multiply by 2^k mod p in the Montgomery domain: multiplying a Montgomery
+// value by a normal coefficient 2^k is exactly k modular doublings.
+__device__ __forceinline__ Fe mul_pow2_double(Fe a, uint32_t k) {
+    for (uint32_t i=0;i<k;i++) a = fe_double(a);
+    return a;
 }
 __device__ __forceinline__ Fe fe_sub(const Fe& a, const Fe& b) {
     Fe r; int64_t borrow = 0;
@@ -314,21 +338,41 @@ __device__ __forceinline__ Fe lc_eval(const GpuTerm* terms, const GpuLc* lcs, ui
     for (uint32_t i=0;i<lc.len;i++) {
         GpuTerm t = terms[lc.start + i];
         uint32_t ckind = t.kind & 3u;
-        Fe v;
         if (t.kind & BOOL_FLAG) {
             uint8_t b = bools[(size_t)t.leaf * n + w];
-            v = b ? fe_one_mont() : fe_zero();
+            if (!b) continue;
+            if (ckind == 0) {
+                acc = fe_add(acc, fe_one_mont());
+            } else if (ckind == 1) {
+                acc = fe_sub(acc, fe_one_mont());
+            } else {
+                // one_mont * coeff_mont * R^-1 == coeff_mont; no multiply needed.
+                Fe coeff;
+                memcpy(&coeff, t.c, sizeof(coeff));
+                acc = fe_add(acc, coeff);
+            }
         } else {
-            v = fields[(size_t)t.leaf * n + w];
-        }
-        if (ckind == 0) {
-            acc = fe_add(acc, v);
-        } else if (ckind == 1) {
-            acc = fe_sub(acc, v);
-        } else {
-            Fe coeff;
-            memcpy(&coeff, t.c, sizeof(coeff));
-            acc = fe_add(acc, mont_mul(v, coeff));
+            Fe v = fields[(size_t)t.leaf * n + w];
+            if (ckind == 0) {
+                acc = fe_add(acc, v);
+            } else if (ckind == 1) {
+                acc = fe_sub(acc, v);
+            } else if (ckind == 3) {
+                uint32_t k = (t.kind >> 2) & 0xffu;
+                Fe prod;
+                if (k <= POW2_DOUBLE_MAX) {
+                    prod = mul_pow2_double(v, k);
+                } else {
+                    Fe coeff;
+                    memcpy(&coeff, t.c, sizeof(coeff));
+                    prod = mont_mul(v, coeff);
+                }
+                acc = fe_add(acc, prod);
+            } else {
+                Fe coeff;
+                memcpy(&coeff, t.c, sizeof(coeff));
+                acc = fe_add(acc, mont_mul(v, coeff));
+            }
         }
     }
     return acc;
@@ -456,6 +500,25 @@ __global__ void materialize_kernel(const Fe* fields, const uint8_t* bools,
             v = fields[(size_t)desc * n + w];
         }
         out[(size_t)leaf * n + w] = v;
+    }
+}
+
+__global__ void pow2_selftest_kernel(const Fe* vals, uint32_t nvals,
+                                     const Fe* coeffs, uint32_t ncoeffs,
+                                     uint32_t* mismatches) {
+    size_t total = (size_t)nvals * (size_t)ncoeffs;
+    for (size_t task = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         task < total;
+         task += (size_t)gridDim.x * blockDim.x) {
+        uint32_t vi = (uint32_t)(task / ncoeffs);
+        uint32_t ki = (uint32_t)(task % ncoeffs) + 1u;
+        Fe v = vals[vi];
+        Fe got = mul_pow2_double(v, ki);
+        Fe exp = mont_mul(v, coeffs[ki - 1u]);
+        uint32_t diff = 0;
+        #pragma unroll
+        for (int i=0;i<NL;i++) diff |= got.w[i] ^ exp.w[i];
+        if (diff) atomicAdd(mismatches, 1u);
     }
 }
 
@@ -775,5 +838,69 @@ extern "C" int gpu_worker_run(void* p, const uint8_t* pub_bools, const uint64_t*
         e = cudaMemcpy(out_hits, w->d_hits, 64 * sizeof(GpuHit), cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) { set_err("copy hits", e); return 16; }
     }
+    return 0;
+}
+
+extern "C" int gpu_selftest_pow2(const uint64_t* vals, uint32_t nvals,
+                                 const uint64_t* coeffs, uint32_t ncoeffs,
+                                 uint32_t* out_tested, uint32_t* out_mismatches) {
+    if (!vals || !coeffs || nvals == 0 || ncoeffs == 0 || ncoeffs > 256u) {
+        snprintf(g_last_error, sizeof(g_last_error), "invalid pow2 selftest args");
+        return 1;
+    }
+    size_t vbytes = (size_t)nvals * sizeof(Fe);
+    size_t cbytes = (size_t)ncoeffs * sizeof(Fe);
+    Fe* d_vals = nullptr;
+    Fe* d_coeffs = nullptr;
+    uint32_t* d_mismatches = nullptr;
+    cudaError_t e;
+    e = cudaMalloc(&d_vals, vbytes);
+    if (e != cudaSuccess) { set_err("selftest malloc vals", e); return 2; }
+    e = cudaMalloc(&d_coeffs, cbytes);
+    if (e != cudaSuccess) { set_err("selftest malloc coeffs", e); cudaFree(d_vals); return 2; }
+    e = cudaMalloc(&d_mismatches, sizeof(uint32_t));
+    if (e != cudaSuccess) {
+        set_err("selftest malloc mismatches", e);
+        cudaFree(d_vals); cudaFree(d_coeffs); return 2;
+    }
+    e = cudaMemcpy(d_vals, vals, vbytes, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        set_err("selftest copy vals", e);
+        cudaFree(d_vals); cudaFree(d_coeffs); cudaFree(d_mismatches); return 3;
+    }
+    e = cudaMemcpy(d_coeffs, coeffs, cbytes, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        set_err("selftest copy coeffs", e);
+        cudaFree(d_vals); cudaFree(d_coeffs); cudaFree(d_mismatches); return 3;
+    }
+    e = cudaMemset(d_mismatches, 0, sizeof(uint32_t));
+    if (e != cudaSuccess) {
+        set_err("selftest memset mismatches", e);
+        cudaFree(d_vals); cudaFree(d_coeffs); cudaFree(d_mismatches); return 3;
+    }
+    size_t total = (size_t)nvals * (size_t)ncoeffs;
+    size_t blocks_sz = (total + 255u) / 256u;
+    uint32_t blocks = blocks_sz > 65535u ? 65535u : (uint32_t)blocks_sz;
+    if (blocks == 0) blocks = 1;
+    pow2_selftest_kernel<<<blocks, 256>>>(d_vals, nvals, d_coeffs, ncoeffs, d_mismatches);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        set_err("pow2_selftest_kernel", e);
+        cudaFree(d_vals); cudaFree(d_coeffs); cudaFree(d_mismatches); return 4;
+    }
+    e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) {
+        set_err("selftest sync", e);
+        cudaFree(d_vals); cudaFree(d_coeffs); cudaFree(d_mismatches); return 5;
+    }
+    uint32_t mismatches = 0;
+    e = cudaMemcpy(&mismatches, d_mismatches, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    if (e != cudaSuccess) {
+        set_err("selftest copy result", e);
+        cudaFree(d_vals); cudaFree(d_coeffs); cudaFree(d_mismatches); return 6;
+    }
+    cudaFree(d_vals); cudaFree(d_coeffs); cudaFree(d_mismatches);
+    if (out_tested) *out_tested = (uint32_t)total;
+    if (out_mismatches) *out_mismatches = mismatches;
     return 0;
 }
