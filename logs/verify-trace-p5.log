@@ -1,0 +1,18 @@
+===SELFTEST_POW2
+[2m2026-12-25T22:08:25.805656Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m POW2 SELFTEST tested=252000 mismatches=0
+[2m2026-12-25T22:08:25.805718Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m POW2 SELFTEST OK: modular doubling k=1..252 matches mont_mul
+===VERIFY_BATCH 1
+[2m2026-12-25T22:08:26.991543Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m CPU reference proof_target=1 (cpu_merkle_ms=18.68)
+[2m2026-12-25T22:08:27.192738Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m GPU run done: proof_target=1 hits=1 elapsed_ms=21.90
+[2m2026-12-25T22:08:27.207941Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-25T22:08:27.207958Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===VERIFY_BATCH 64
+[2m2026-12-25T22:08:28.513816Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m CPU reference proof_target=1 (cpu_merkle_ms=18.71)
+[2m2026-12-25T22:08:28.713266Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m GPU run done: proof_target=1 hits=1 elapsed_ms=21.90
+[2m2026-12-25T22:08:28.728238Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-25T22:08:28.728253Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===VERIFY_BATCH 4096
+[2m2026-12-25T22:08:30.037362Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m CPU reference proof_target=1 (cpu_merkle_ms=18.69)
+[2m2026-12-25T22:08:30.232711Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m GPU run done: proof_target=1 hits=1 elapsed_ms=21.85
+[2m2026-12-25T22:08:30.247725Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-25T22:08:30.247739Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU

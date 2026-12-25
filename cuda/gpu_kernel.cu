@@ -213,99 +213,115 @@ __device__ __forceinline__ uint64_t rotl64(uint64_t v, int n) {
     return n == 0 ? v : ((v << n) | (v >> (64 - n)));
 }
 
+// Keccak-f[1600] with fixed rotations folded into the source (no RHO table
+// lookups or variable shifts) and an in-place rho/pi cycle to avoid the 25-lane
+// temporary array. This keeps the permutation compact and register-friendly.
 __device__ __forceinline__ void keccak_f(uint64_t st[25]) {
     for (int rnd=0; rnd<24; rnd++) {
-        uint64_t C[5], D[5];
-        #pragma unroll
-        for (int x=0;x<5;x++) C[x] = st[x] ^ st[x+5] ^ st[x+10] ^ st[x+15] ^ st[x+20];
-        #pragma unroll
-        for (int x=0;x<5;x++) D[x] = C[(x+4)%5] ^ rotl64(C[(x+1)%5], 1);
-        #pragma unroll
-        for (int x=0;x<5;x++)
-            #pragma unroll
-            for (int y=0;y<5;y++) st[x + 5*y] ^= D[x];
+        uint64_t c0 = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
+        uint64_t c1 = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21];
+        uint64_t c2 = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22];
+        uint64_t c3 = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23];
+        uint64_t c4 = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24];
+        uint64_t d0 = c4 ^ rotl64(c1, 1);
+        uint64_t d1 = c0 ^ rotl64(c2, 1);
+        uint64_t d2 = c1 ^ rotl64(c3, 1);
+        uint64_t d3 = c2 ^ rotl64(c4, 1);
+        uint64_t d4 = c3 ^ rotl64(c0, 1);
+        st[0] ^= d0; st[5] ^= d0; st[10] ^= d0; st[15] ^= d0; st[20] ^= d0;
+        st[1] ^= d1; st[6] ^= d1; st[11] ^= d1; st[16] ^= d1; st[21] ^= d1;
+        st[2] ^= d2; st[7] ^= d2; st[12] ^= d2; st[17] ^= d2; st[22] ^= d2;
+        st[3] ^= d3; st[8] ^= d3; st[13] ^= d3; st[18] ^= d3; st[23] ^= d3;
+        st[4] ^= d4; st[9] ^= d4; st[14] ^= d4; st[19] ^= d4; st[24] ^= d4;
 
-        uint64_t B[25];
+        // Rho + Pi: cycle [1,10,7,11,17,18,3,5,16,8,21,24,4,15,23,19,13,12,2,20,14,22,9,6]
+        uint64_t tmp = st[1], tnext;
+        tnext = st[10]; st[10] = rotl64(tmp, 1);  tmp = tnext;
+        tnext = st[7];  st[7]  = rotl64(tmp, 3);  tmp = tnext;
+        tnext = st[11]; st[11] = rotl64(tmp, 6);  tmp = tnext;
+        tnext = st[17]; st[17] = rotl64(tmp, 10); tmp = tnext;
+        tnext = st[18]; st[18] = rotl64(tmp, 15); tmp = tnext;
+        tnext = st[3];  st[3]  = rotl64(tmp, 21); tmp = tnext;
+        tnext = st[5];  st[5]  = rotl64(tmp, 28); tmp = tnext;
+        tnext = st[16]; st[16] = rotl64(tmp, 36); tmp = tnext;
+        tnext = st[8];  st[8]  = rotl64(tmp, 45); tmp = tnext;
+        tnext = st[21]; st[21] = rotl64(tmp, 55); tmp = tnext;
+        tnext = st[24]; st[24] = rotl64(tmp, 2);  tmp = tnext;
+        tnext = st[4];  st[4]  = rotl64(tmp, 14); tmp = tnext;
+        tnext = st[15]; st[15] = rotl64(tmp, 27); tmp = tnext;
+        tnext = st[23]; st[23] = rotl64(tmp, 41); tmp = tnext;
+        tnext = st[19]; st[19] = rotl64(tmp, 56); tmp = tnext;
+        tnext = st[13]; st[13] = rotl64(tmp, 8);  tmp = tnext;
+        tnext = st[12]; st[12] = rotl64(tmp, 25); tmp = tnext;
+        tnext = st[2];  st[2]  = rotl64(tmp, 43); tmp = tnext;
+        tnext = st[20]; st[20] = rotl64(tmp, 62); tmp = tnext;
+        tnext = st[14]; st[14] = rotl64(tmp, 18); tmp = tnext;
+        tnext = st[22]; st[22] = rotl64(tmp, 39); tmp = tnext;
+        tnext = st[9];  st[9]  = rotl64(tmp, 61); tmp = tnext;
+        tnext = st[6];  st[6]  = rotl64(tmp, 20); tmp = tnext;
+        st[1] = rotl64(tmp, 44);
+
         #pragma unroll
-        for (int x=0;x<5;x++) {
-            #pragma unroll
-            for (int y=0;y<5;y++) {
-                int idx = x + 5*y;
-                int nx = y;
-                int ny = (2*x + 3*y) % 5;
-                B[nx + 5*ny] = rotl64(st[idx], RHO[idx]);
-            }
-        }
-        #pragma unroll
-        for (int x=0;x<5;x++) {
-            #pragma unroll
-            for (int y=0;y<5;y++) {
-                st[x + 5*y] = B[x + 5*y] ^ ((~B[(x+1)%5 + 5*y]) & B[(x+2)%5 + 5*y]);
-            }
+        for (int y=0; y<5; y++) {
+            int b = 5*y;
+            uint64_t a0 = st[b+0], a1 = st[b+1], a2 = st[b+2], a3 = st[b+3], a4 = st[b+4];
+            st[b+0] = a0 ^ ((~a1) & a2);
+            st[b+1] = a1 ^ ((~a2) & a3);
+            st[b+2] = a2 ^ ((~a3) & a4);
+            st[b+3] = a3 ^ ((~a4) & a0);
+            st[b+4] = a4 ^ ((~a0) & a1);
         }
         st[0] ^= KECCAK_RC[rnd];
     }
 }
 
-__device__ __forceinline__ uint64_t load64_le(const uint8_t* p) {
-    uint64_t v;
-    memcpy(&v, p, 8);
-    return v;
-}
-__device__ __forceinline__ void store64_le(uint8_t* p, uint64_t v) {
-    memcpy(p, &v, 8);
-}
-
-__device__ void sha3_256(const uint8_t* data, int len, uint32_t out_words[8]) {
+// SHA3-256 of the 32-byte leaf preimage = bit-shift-left-by-1 of the
+// normal-domain field element (little-endian 256-bit integer).
+__device__ __forceinline__ void sha3_leaf_normal(const Fe& normal, uint64_t out[4]) {
     uint64_t st[25];
     #pragma unroll
     for (int i=0;i<25;i++) st[i]=0;
-    const int rate = 136;
-    int pos = 0;
-    while (len - pos >= rate) {
-        for (int i=0;i<17;i++) st[i] ^= load64_le(data + pos + 8*i);
-        keccak_f(st);
-        pos += rate;
-    }
-    uint8_t block[136];
-    memset(block, 0, 136);
-    int rem = len - pos;
-    if (rem > 0) memcpy(block, data + pos, rem);
-    block[rem] ^= 0x06;
-    block[135] ^= 0x80;
-    for (int i=0;i<17;i++) st[i] ^= load64_le(block + 8*i);
+    uint64_t x0 = (uint64_t)normal.w[0] | ((uint64_t)normal.w[1] << 32);
+    uint64_t x1 = (uint64_t)normal.w[2] | ((uint64_t)normal.w[3] << 32);
+    uint64_t x2 = (uint64_t)normal.w[4] | ((uint64_t)normal.w[5] << 32);
+    uint64_t x3 = (uint64_t)normal.w[6] | ((uint64_t)normal.w[7] << 32);
+    st[0] = x0 << 1;
+    st[1] = (x1 << 1) | (x0 >> 63);
+    st[2] = (x2 << 1) | (x1 >> 63);
+    st[3] = (x3 << 1) | (x2 >> 63);
+    st[4] = 0x0000000000000006ULL;   // 0x06 padding at byte 32
+    st[16] = 0x8000000000000000ULL;  // final 0x80 padding bit at byte 135
     keccak_f(st);
-    // squeeze 32 bytes = 4 lanes little endian
-    for (int i=0;i<4;i++) {
-        uint64_t v = st[i];
-        out_words[2*i] = (uint32_t)v;
-        out_words[2*i+1] = (uint32_t)(v >> 32);
-    }
+    out[0] = st[0]; out[1] = st[1]; out[2] = st[2]; out[3] = st[3];
 }
 
-__device__ __forceinline__ void digest_to_preimage_leaf(const Fe& normal, uint8_t out[32]) {
-    const uint8_t* in = (const uint8_t*)&normal;
-    uint8_t carry = 0;
-    for (int i=0;i<32;i++) {
-        uint8_t b = in[i];
-        out[i] = (uint8_t)((b << 1) | carry);
-        carry = (uint8_t)(b >> 7);
+// SHA3-256 of the 257-byte parent preimage:
+//   preimage = ((concat(child[0..7]) << 1) | 1)
+// absorbed as block0 = bytes 0..135 (17 lanes) and block1 = bytes 136..256
+// (15 full lanes + 1 byte) with SHA3 padding at byte offset 121 / 135.
+__device__ __forceinline__ void sha3_parent_words(const uint64_t w[32], uint64_t out[4]) {
+    uint64_t st[25];
+    #pragma unroll
+    for (int i=0;i<17;i++) {
+        uint64_t wi = w[i];
+        uint64_t prev = (i == 0) ? 0ULL : w[i-1];
+        st[i] = (wi << 1) | ((i == 0) ? 1ULL : (prev >> 63));
     }
-}
+    #pragma unroll
+    for (int i=17;i<25;i++) st[i]=0;
+    keccak_f(st);
 
-__device__ __forceinline__ void fill_path_preimage(const uint32_t words[8][8], uint8_t out[257]) {
-    memset(out, 0, 257);
-    out[0] = 1;
-    int idx = 0;
-    for (int c=0;c<8;c++) {
-        const uint8_t* child = (const uint8_t*)words[c];
-        for (int b=0;b<32;b++) {
-            uint8_t x = child[b];
-            out[idx] |= (uint8_t)(x << 1);
-            out[idx+1] |= (uint8_t)(x >> 7);
-            idx++;
-        }
+    uint64_t prev = w[16];
+    #pragma unroll
+    for (int j=0;j<15;j++) {
+        uint64_t wi = w[17+j];
+        st[j] ^= (wi << 1) | (prev >> 63);
+        prev = wi;
     }
+    st[15] ^= (prev >> 63) | (0x06ULL << 8);
+    st[16] ^= 0x8000000000000000ULL;
+    keccak_f(st);
+    out[0] = st[0]; out[1] = st[1]; out[2] = st[2]; out[3] = st[3];
 }
 
 __device__ __forceinline__ uint32_t arr_get_bit(const uint32_t a[4], int i) {
@@ -570,8 +586,8 @@ __global__ void pow2_selftest_kernel(const Fe* vals, uint32_t nvals,
     }
 }
 
-__constant__ uint32_t ZERO_LEAF_HASH[8];
-__constant__ uint32_t ONE_LEAF_HASH[8];
+__constant__ uint64_t ZERO_LEAF_HASH[4];
+__constant__ uint64_t ONE_LEAF_HASH[4];
 
 __global__ void bottom_hash_kernel(const Fe* fields, const uint8_t* bools,
                                    const uint32_t* leaf_desc, uint64_t* tree, uint32_t n,
@@ -585,61 +601,59 @@ __global__ void bottom_hash_kernel(const Fe* fields, const uint8_t* bools,
          task += (size_t)gridDim.x * blockDim.x) {
         uint32_t p = start + (uint32_t)(task / n);
         uint32_t w = (uint32_t)(task % n);
-        uint32_t words[8][8];
+        uint64_t wds[32];
         uint32_t first_child = p * 8u + 1u;
+        #pragma unroll
         for (int j=0;j<8;j++) {
             uint32_t leaf = (first_child + (uint32_t)j) - num_nodes;
             if (leaf >= raw_leaves) {
-                memcpy(words[j], ZERO_LEAF_HASH, 32);
+                memcpy(&wds[j*4], ZERO_LEAF_HASH, 32);
             } else {
                 uint32_t desc = leaf_desc[leaf];
                 if (desc & BOOL_FLAG) {
                     uint32_t slot = desc & INDEX_MASK;
                     uint8_t b = bools[(size_t)slot * n + w];
-                    memcpy(words[j], b ? ONE_LEAF_HASH : ZERO_LEAF_HASH, 32);
+                    memcpy(&wds[j*4], b ? ONE_LEAF_HASH : ZERO_LEAF_HASH, 32);
                 } else {
                     Fe v = fields[(size_t)desc * n + w];
                     Fe normal = from_mont(v);
-                    uint8_t pre[32];
-                    digest_to_preimage_leaf(normal, pre);
-                    uint32_t dig[8];
-                    sha3_256(pre, 32, dig);
-                    memcpy(words[j], dig, 32);
+                    sha3_leaf_normal(normal, &wds[j*4]);
                 }
             }
         }
-        uint8_t pre[257];
-        fill_path_preimage(words, pre);
-        uint32_t dig[8];
-        sha3_256(pre, 257, dig);
+        uint64_t dig[4];
+        sha3_parent_words(wds, dig);
         uint64_t* out = tree + ((size_t)p * n + w) * 4;
-        memcpy(out, dig, 32);
+        out[0] = dig[0]; out[1] = dig[1]; out[2] = dig[2]; out[3] = dig[3];
     }
 }
 
-__global__ void parent_hash_kernel(uint64_t* tree, uint32_t n, uint32_t start, uint32_t count) {
+__global__ void parent_hash_kernel(uint64_t* __restrict__ tree, uint32_t n,
+                                   uint32_t start, uint32_t count) {
     size_t total = (size_t)count * (size_t)n;
     for (size_t task = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
          task < total;
          task += (size_t)gridDim.x * blockDim.x) {
         uint32_t p = start + (uint32_t)(task / n);
         uint32_t w = (uint32_t)(task % n);
-        uint32_t words[8][8];
+        uint64_t wds[32];
         uint32_t first_child = p * 8u + 1u;
+        #pragma unroll
         for (int j=0;j<8;j++) {
             const uint64_t* child = tree + ((size_t)(first_child + (uint32_t)j) * n + w) * 4;
-            memcpy(words[j], child, 32);
+            wds[j*4+0] = child[0];
+            wds[j*4+1] = child[1];
+            wds[j*4+2] = child[2];
+            wds[j*4+3] = child[3];
         }
-        uint8_t pre[257];
-        fill_path_preimage(words, pre);
-        uint32_t dig[8];
-        sha3_256(pre, 257, dig);
+        uint64_t dig[4];
+        sha3_parent_words(wds, dig);
         uint64_t* out = tree + ((size_t)p * n + w) * 4;
-        memcpy(out, dig, 32);
+        out[0] = dig[0]; out[1] = dig[1]; out[2] = dig[2]; out[3] = dig[3];
     }
 }
 
-__constant__ uint32_t EMPTY_HASH[8];
+__constant__ uint64_t EMPTY_HASH[4];
 
 __global__ void finalize_kernel(uint64_t* tree, const uint64_t* counters, uint32_t n,
                                 uint64_t target, uint32_t generation,
@@ -647,16 +661,17 @@ __global__ void finalize_kernel(uint64_t* tree, const uint64_t* counters, uint32
                                 GpuHit* hits, uint32_t padding_depth) {
     uint32_t w = blockIdx.x * blockDim.x + threadIdx.x;
     if (w >= n) return;
-    uint32_t root_words[8];
+    uint64_t root_words[4];
     memcpy(root_words, tree + ((size_t)0 * n + w) * 4, 32);
     for (uint32_t d=0; d<padding_depth; d++) {
-        uint32_t words[8][8];
-        memcpy(words[0], root_words, 32);
-        for (int j=1;j<8;j++) memcpy(words[j], EMPTY_HASH, 32);
-        uint8_t pre[257];
-        fill_path_preimage(words, pre);
-        uint32_t dig[8];
-        sha3_256(pre, 257, dig);
+        uint64_t wds[32];
+        #pragma unroll
+        for (int j=0;j<8;j++) {
+            if (j==0) memcpy(&wds[0], root_words, 32);
+            else memcpy(&wds[j*4], EMPTY_HASH, 32);
+        }
+        uint64_t dig[4];
+        sha3_parent_words(wds, dig);
         memcpy(root_words, dig, 32);
     }
     const uint8_t* rb = (const uint8_t*)root_words;

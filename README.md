@@ -239,6 +239,52 @@ remaining global bottleneck is Merkle/SHA3 (especially `bottom_hash_kernel`), wh
 the P5 target; witness at small batch is still latency-bound because only n/32 warps
 exist and scalar ops cannot productively use a full warp per witness.
 
+## Optimization M5 (P5 specialized Keccak/SHA3 + fixed-length hashing)
+
+Implemented:
+
+- **Specialized SHA3-256 for both fixed input sizes** (generic `sha3_256`, byte block
+  buffer, `memset`/`memcpy`, and `fill_path_preimage` removed from the hot path):
+  - **Leaf**: `sha3_leaf_normal` converts the normal-domain `Fe` directly into the
+    bit-shifted 32-byte preimage as four 64-bit lanes, puts the 0x06/0x80 SHA3 padding
+    directly into lanes 4 and 16, and runs one `keccak_f`.
+  - **Parent**: `sha3_parent_words` constructs the 257-byte parent preimage
+    `((concat(children[0..7]) << 1) | 1)` directly as two 17-lane SHA3 blocks:
+    block0 lanes 0..16 from digest words 0..16, block1 lanes 0..14 from words 17..31,
+    lane15 = `(w31>>63) | (0x06<<8)`, lane16 = `0x80<<56`, then two `keccak_f` calls.
+  - Boolean leaves and padded leaves still bypass SHA3 entirely via
+    `ZERO_LEAF_HASH` / `ONE_LEAF_HASH` constants; only real field leaves are hashed.
+- **Keccak-f rewrite**:
+  - fixed Rho rotations folded into the source (no `RHO` table lookups or variable
+    shifts);
+  - in-place Rho/Pi cycle eliminates the 25-lane `B[25]` temporary array;
+  - explicit Theta/Chi with compile-time lane indices and the rolled 24-round loop
+    (full round unrolling was tested and regressed ~15% from I-cache/register pressure).
+- **ptxas** (`logs/ptxas-p5.log`): bottom_hash registers **165 -> 136**, stack frame
+  **256B -> 0**; parent_hash registers **239 -> 112**, 0 stack, 0 spills for all kernels.
+  Block-size (64/128) and `-maxrregcount=128` variants were benchmarked and gave no
+  gain over the default launch, so 128 is kept.
+
+Real RTX 4090 results (`logs/opt-p5-vast4090.log`, `logs/verify-trace-p5.log`,
+`logs/verify-epoch-p5.log`, `logs/ptxas-p5.log`, CUDA 12.4, sm_89):
+
+| Test | M4 | P5 | vs M4 |
+| --- | ---: | ---: | ---: |
+| pow2 selftest (252,000 pairs) | 0 mismatches | **0 mismatches** | — |
+| verify-trace batch 1 / 64 / 4096 | 0 mismatch | **0 mismatch** (30,624 leaves) | — |
+| verify-epoch (real epoch, 31,677 leaves) | 0 mismatch | **0 mismatch** (targets 11712970 all match) | — |
+| bench batch 4096 | 88,192.33 proof/s | **113,481.21 proof/s** | 1.29x |
+| bench batch 8192 | 117,645.99 proof/s | **181,586.94 proof/s** | 1.54x |
+| bench batch 16384 | 136,935.91 proof/s | **227,412.49 proof/s** | 1.66x |
+| bench batch 32768 | 147,237.83 proof/s | **263,565.78 proof/s** | 1.79x |
+| bench batch 65536 | 149,146.00 proof/s | **275,629.03 proof/s** | 1.85x |
+
+Post-P5 profile: at batch 4096 witness 22.1 ms (66%), bottom_hash 9.95 ms (30%),
+parent_hash 1.07 ms, total_event 33.48 ms; at batch 65536 bottom_hash 173.0 ms (73%),
+witness 41.3 ms (17%), parent_hash 17.8 ms (7.5%), H2D 5.7 ms, total_event 237.8 ms.
+`bottom_hash` and `parent_hash` both improved ~2x. Remaining work: witness latency at
+small batch (P4 residual) and further hash/stream/host overlap (P6).
+
 ## First-version vast.ai RTX 4090 results (logs in `logs/`)
 
 All tests ran on a vast.ai RTX 4090 24GB (CUDA 12.4, driver 580.126.20).
@@ -278,8 +324,8 @@ Notes:
   run relayed the container's TLS connection through a local TCP relay via an SSH reverse
   tunnel; protocol/TLS still terminated end-to-end between the GPU host and F2Pool.
   For production, use a host/IP with direct F2Pool access or a stable proxy.
-- Default `--batch 4096` is safe (after M2 only ~1.04GiB VRAM) and reaches 88.2k proof/s
-  after M4; `--batch 65536` uses ~16.66GiB VRAM and reaches 149.1k proof/s on RTX 4090.
+- Default `--batch 4096` is safe (after M2 only ~1.04GiB VRAM) and reaches 113.5k proof/s
+  after P5; `--batch 65536` uses ~16.66GiB VRAM and reaches 275.6k proof/s on RTX 4090.
 - `bench-trace --profile` prints per-phase CUDA event timings (H2D / witness / bottom_hash
   / parent_hash / finalize / total).
 - First version targets only RTX 4090 (`-arch=sm_89`).
