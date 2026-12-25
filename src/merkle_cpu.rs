@@ -83,6 +83,17 @@ pub fn zero_leaf_hash_words() -> [u32; 8] {
     out
 }
 
+/// SHA3-256 of the leaf preimage for normal-domain field element 1
+/// (byte 0 == 0x02, remaining bytes zero).
+pub fn one_leaf_hash_words() -> [u32; 8] {
+    let h = sha3_256(&leaf_preimage_from_limbs(&[1u64, 0, 0, 0]));
+    let mut out = [0u32; 8];
+    for i in 0..8 {
+        out[i] = u32::from_le_bytes(h[i * 4..(i + 1) * 4].try_into().unwrap());
+    }
+    out
+}
+
 pub fn root_to_proof_target(root: &[u8; DIGEST]) -> u64 {
     let mut value: u64 = 0;
     for i in 0..64 {

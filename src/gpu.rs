@@ -1,7 +1,9 @@
 //! Runtime FFI binding to the CUDA shared library `libgpu_kernel.so`.
 
-use crate::trace::{CompiledProgram, GpuBitOut, GpuHit, GpuLc, GpuOp, GpuTerm};
-use anyhow::{anyhow, Context, Result};
+use crate::trace::{
+    bool_from_normal_limbs, CompiledProgram, GpuBitOut, GpuHit, GpuLc, GpuOp, GpuTerm, BOOL_FLAG,
+};
+use anyhow::{anyhow, bail, Context, Result};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::PathBuf;
@@ -15,16 +17,23 @@ type CreateFn = unsafe extern "C" fn(
     u32,
     *const GpuBitOut,
     u32,
+    *const u32,
     u32,
     u32,
     u32,
     u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *const u32,
     *const u32,
     *const u32,
 ) -> *mut c_void;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 type RunFn = unsafe extern "C" fn(
     *mut c_void,
+    *const u8,
     *const u64,
     *const u64,
     u32,
@@ -38,6 +47,14 @@ type RunFn = unsafe extern "C" fn(
 ) -> c_int;
 type ErrorFn = unsafe extern "C" fn() -> *const c_char;
 
+/// Split, compact public leaves for a batch of witnesses:
+/// - `bools`: `[public_bool_count * n]` uint8 values (0/1), bool-major.
+/// - `fields`: `[public_field_count * n * 4]` u64 limbs (Montgomery), field-major.
+pub struct PackedPublicLeaves {
+    pub bools: Vec<u8>,
+    pub fields: Vec<u64>,
+}
+
 pub struct GpuWorker {
     _lib: Library,
     worker: *mut c_void,
@@ -47,6 +64,9 @@ pub struct GpuWorker {
     pub batch: u32,
     pub public_len: u32,
     pub raw_leaves: u32,
+    pub leaf_desc: Vec<u32>,
+    pub public_bool_count: u32,
+    pub public_field_count: u32,
 }
 
 unsafe impl Send for GpuWorker {}
@@ -63,14 +83,14 @@ impl GpuWorker {
             let destroy: DestroyFn = *lib.get(b"gpu_worker_destroy\0")?;
             let run: RunFn = *lib.get(b"gpu_worker_run\0")?;
             let last_error: ErrorFn = *lib.get(b"gpu_last_error\0")?;
-            // Adaptive batch size: leaves (raw_leaves*32) + tree buffer
-            // ((num_nodes + raw_leaves)*32) per witness on device. Keep ~18GiB budget
-            // so epochs with large padded trees still fit on a 24GB RTX 4090.
+            // Adaptive batch size: compact bool leaves + field leaves + internal
+            // Merkle tree nodes (leaf hashes are fused into bottom_hash_kernel).
+            // Keep ~18GiB budget so large epochs still fit on a 24GB RTX 4090.
             let max_leaves = program.padded_leaves;
             let num_nodes = (max_leaves - 1) / 7;
-            // Leaves (raw_leaves*32) + internal Merkle nodes only (num_nodes*32);
-            // leaf hashes are fused into the bottom parent hash kernel.
-            let per_witness = ((program.raw_leaves as u64) + (num_nodes as u64)) * 32;
+            let per_witness = (program.field_count as u64) * 32
+                + (program.bool_count as u64)
+                + (num_nodes as u64) * 32;
             let budget: u64 = 18u64 * 1024 * 1024 * 1024;
             let mut eff_batch = batch.min((budget / per_witness.max(1)).max(1) as u32);
             if eff_batch > 64 {
@@ -78,6 +98,7 @@ impl GpuWorker {
             }
             let empty_hash = crate::merkle_cpu::empty_hash_words();
             let zero_leaf_hash = crate::merkle_cpu::zero_leaf_hash_words();
+            let one_leaf_hash = crate::merkle_cpu::one_leaf_hash_words();
             let worker = create(
                 program.ops.as_ptr(),
                 program.ops.len() as u32,
@@ -87,12 +108,18 @@ impl GpuWorker {
                 program.lcs.len() as u32,
                 program.bit_outs.as_ptr(),
                 program.bit_outs.len() as u32,
-                program.public_len,
+                program.leaf_desc.as_ptr(),
                 program.raw_leaves,
+                program.field_count,
+                program.bool_count,
+                program.public_len,
+                program.public_bool_count,
+                program.public_field_count,
                 program.padded_leaves,
                 eff_batch,
                 empty_hash.as_ptr(),
                 zero_leaf_hash.as_ptr(),
+                one_leaf_hash.as_ptr(),
             );
             let last_error_str = unsafe {
                 let p = last_error();
@@ -103,7 +130,11 @@ impl GpuWorker {
                 }
             };
             if worker.is_null() {
-                return Err(anyhow!("gpu_worker_create failed (batch={}): {}", eff_batch, last_error_str));
+                return Err(anyhow!(
+                    "gpu_worker_create failed (batch={}): {}",
+                    eff_batch,
+                    last_error_str
+                ));
             }
             Ok(Self {
                 _lib: lib,
@@ -114,6 +145,9 @@ impl GpuWorker {
                 batch: eff_batch,
                 public_len: program.public_len,
                 raw_leaves: program.raw_leaves,
+                leaf_desc: program.leaf_desc.clone(),
+                public_bool_count: program.public_bool_count,
+                public_field_count: program.public_field_count,
             })
         }
     }
@@ -129,30 +163,72 @@ impl GpuWorker {
         }
     }
 
-    /// Build leaf-major public leaf buffer (Montgomery limbs) for n witnesses.
+    /// Build compact public leaf buffers for `n` witnesses using the same public
+    /// values for every witness. Boolean leaves become uint8 0/1; field leaves
+    /// stay 32-byte Montgomery limbs.
     pub fn pack_public_leaves(
         &self,
         public_normal: &[[u64; 4]],
         n: u32,
         convert_to_mont: impl Fn(&[u64; 4]) -> [u64; 4],
-    ) -> Vec<u64> {
+    ) -> Result<PackedPublicLeaves> {
+        if n == 0 {
+            bail!("pack_public_leaves: n must be > 0");
+        }
         let nl = self.public_len as usize;
-        let mut out = vec![0u64; nl * n as usize * 4];
+        if public_normal.len() < nl {
+            bail!(
+                "public leaf values len {} < public_len {}",
+                public_normal.len(),
+                nl
+            );
+        }
+        let n_usize = n as usize;
+        let nb = self.public_bool_count as usize;
+        let nf = self.public_field_count as usize;
+        let mut bools = vec![0u8; nb * n_usize];
+        let mut fields = vec![0u64; nf * n_usize * 4];
         for leaf in 0..nl {
-            let m = convert_to_mont(&public_normal[leaf]);
-            for w in 0..n as usize {
-                let off = (leaf * n as usize + w) * 4;
-                out[off..off + 4].copy_from_slice(&m);
+            let desc = *self
+                .leaf_desc
+                .get(leaf)
+                .ok_or_else(|| anyhow!("public leaf {} missing descriptor", leaf))?;
+            if desc & BOOL_FLAG != 0 {
+                let slot = (desc & !BOOL_FLAG) as usize;
+                if slot >= nb {
+                    bail!("public bool leaf {} slot {} >= {}", leaf, slot, nb);
+                }
+                let b = bool_from_normal_limbs(&public_normal[leaf]).ok_or_else(|| {
+                    anyhow!(
+                        "public boolean leaf {} has non-boolean value {:x?}",
+                        leaf,
+                        public_normal[leaf]
+                    )
+                })?;
+                for w in 0..n_usize {
+                    bools[slot * n_usize + w] = b;
+                }
+            } else {
+                let slot = desc as usize;
+                if slot >= nf {
+                    bail!("public field leaf {} slot {} >= {}", leaf, slot, nf);
+                }
+                let m = convert_to_mont(&public_normal[leaf]);
+                for w in 0..n_usize {
+                    let off = (slot * n_usize + w) * 4;
+                    fields[off..off + 4].copy_from_slice(&m);
+                }
             }
         }
-        out
+        Ok(PackedPublicLeaves { bools, fields })
     }
 
     /// Run a batch of n witnesses. If verify_mode != 0, proof targets (n) and all
-    /// raw leaves (n * raw_leaves * 4 u64) are copied back to host.
+    /// raw leaves (n * raw_leaves * 4 u64, original leaf order Montgomery Fe) are
+    /// copied back to host for compatibility with the existing verification ABI.
     pub fn run(
         &self,
-        pub_leaves_mont: &[u64],
+        pub_leaves: &PackedPublicLeaves,
         counters: &[u64],
         target: u64,
         generation: u32,
@@ -162,9 +238,26 @@ impl GpuWorker {
         if n == 0 || n > self.batch {
             return Err(anyhow!("invalid batch n={} max={}", n, self.batch));
         }
-        let mut proof_targets = if verify_mode { vec![0u64; n as usize] } else { Vec::new() };
+        let n_usize = n as usize;
+        let need_bools = self.public_bool_count as usize * n_usize;
+        let need_fields = self.public_field_count as usize * n_usize * 4;
+        if pub_leaves.bools.len() < need_bools {
+            return Err(anyhow!(
+                "packed public bools len {} < {}",
+                pub_leaves.bools.len(),
+                need_bools
+            ));
+        }
+        if pub_leaves.fields.len() < need_fields {
+            return Err(anyhow!(
+                "packed public fields len {} < {}",
+                pub_leaves.fields.len(),
+                need_fields
+            ));
+        }
+        let mut proof_targets = if verify_mode { vec![0u64; n_usize] } else { Vec::new() };
         let mut leaves_out = if verify_mode {
-            vec![0u64; self.raw_leaves as usize * n as usize * 4]
+            vec![0u64; self.raw_leaves as usize * n_usize * 4]
         } else {
             Vec::new()
         };
@@ -173,7 +266,16 @@ impl GpuWorker {
         let rc = unsafe {
             (self.run)(
                 self.worker,
-                pub_leaves_mont.as_ptr(),
+                if need_bools > 0 {
+                    pub_leaves.bools.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                if need_fields > 0 {
+                    pub_leaves.fields.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
                 counters.as_ptr(),
                 n,
                 target,

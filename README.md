@@ -16,8 +16,10 @@ CPU host (Rust, F2Pool Stratum TLS):
 
 GPU (CUDA, RTX 4090 / sm_89 first version):
   witness_kernel: one thread per counter; executes all witness ops (mul, inv, ternary,
-    bool ops, field_neq, field_to_bit) over Montgomery field elements
-  leaf_hash_kernel + parent_hash_kernel: full 8-ary SHA3-256 Merkle tree on GPU
+    bool ops, field_neq, field_to_bit) with compact uint8 bool leaves and montgomery
+    field leaves
+  bottom_hash_kernel + parent_hash_kernel: fused leaf hashing + full 8-ary SHA3-256
+    Merkle tree on GPU (bool leaves use precomputed zero/one leaf hashes)
   finalize_kernel: padding depth, root -> u64 proof_target, compare proof_target >= pool_target
     only hits are written to a result buffer (atomic hit count + hit entries)
 ```
@@ -89,6 +91,57 @@ Next bottlenecks: the remaining ~12,628 boolean ops still load/store 32B `Fe` le
 and do 8-limb zero checks (P2), LC terms with non-±1 coefficients still use full
 Montgomery CIOS (P3), and occupancy is still limited by 1 thread/witness (P4).
 
+## Optimization M2 (P2 compact boolean leaves + direct boolean ops)
+
+Implemented:
+
+- Leaf storage is split by type in `src/trace.rs` / `cuda/gpu_kernel.cu`:
+  - **28,154 boolean leaves** use compact `uint8_t` (1 byte/witness), stored bool-major;
+  - **2,971 field leaves** keep 32-byte Montgomery `Fe` storage, field-major;
+  - `leaf_desc` maps every original leaf index to `(BOOL_FLAG | bool_slot)` or `field_slot`.
+  - Public inputs are packed in the same split layout: 499 bool bytes + 2 field `Fe`s
+    per witness (was 501 `Fe`s).
+- Boolean ops (`bool_and/or/xor/nand/nor/bool_ternary`) load/store 1-byte bools and
+  perform bit operations directly. A single boolean leaf with coefficient +1 is encoded
+  as a direct operand (`DIRECT_BOOL_FLAG | slot`); only multi-term bool LCs (e.g. the
+  700 `bool_ternary` condition LCs) still evaluate an `Fe` LC and do a zero test.
+- `bool_ternary` is split from field `ternary` (kind 14 vs kind 2); `field_to_bit`,
+  `field_neq`, and `udivbit` write compact bool bytes. `field_to_bit` still groups all
+  requested bits per canonical input LC so `from_mont` runs once.
+- Field LCs referencing bool leaves expand them to `0/1` Montgomery `Fe` on the fly;
+  all field semantics and coefficient handling are unchanged.
+- `bottom_hash_kernel` hashes field leaves from compact field storage, and uses
+  precomputed `ZERO_LEAF_HASH` / `ONE_LEAF_HASH` constants for bool leaves (no SHA3
+  needed per boolean leaf).
+- `verify_mode` runs `materialize_kernel` to reconstruct the original leaf-major
+  Montgomery `Fe` buffer, so the existing verification output ABI/order/domain is
+  unchanged (verify-trace and verify-epoch still compare the same layout).
+- Per-witness GPU memory (`logs/ptxas-p2.log`): **273,018 bytes** (down from ~1.15MB in
+  M1), i.e. batch 4096 ~1.04GiB and batch 65536 ~16.66GiB (within the same 18GiB cap).
+  All kernels report `0 bytes spill stores/loads`.
+
+Real RTX 4090 results (`logs/opt-p2-vast4090.log`, `logs/verify-trace-p2.log`,
+`logs/verify-epoch-p2.log`, CUDA 12.4, sm_89):
+
+| Test | M1 | M2 (P2) | vs M1 |
+| --- | --- | --- | --- |
+| verify-trace batch 1 / 64 / 4096 | 0 mismatch | **0 mismatch** (30,624 leaves) | — |
+| verify-epoch (real epoch, 31,677 leaves) | 0 mismatch | **0 mismatch** (targets 11712970 all match) | — |
+| compiled ops / LC terms / LCs | 15,741 / 43,355 / — | **15,741 / 21,031 / 3,127** | 2.06x fewer terms |
+| field leaves / bool leaves | — | **2,971 / 28,154** | — |
+| bench batch 4096 | 28,568.80 proof/s | **57,316.61 proof/s** | 2.01x |
+| bench batch 8192 | 36,575.67 proof/s | **91,023.15 proof/s** | 2.49x |
+| bench batch 16384 | 41,277.11 proof/s | **121,098.94 proof/s** | 2.93x |
+| bench batch 32768 | — | **137,716.29 proof/s** | — |
+| bench batch 65536 | — | **144,531.83 proof/s** | 5.06x vs M1 4096 |
+
+`--batch 4096` remains the default and now uses only ~1.04GiB VRAM; for maximum 4090
+throughput `--batch 65536` fits in ~16.66GiB and reaches **144.5k proof/s**.
+
+Next bottlenecks: P3 pow2-coefficient fast multiply (most LC terms and mul ops still use
+full Montgomery CIOS), P4 occupancy / multi-thread per witness if larger batch is capped,
+and P5 Keccak/SHA3 optimization for Merkle parent levels.
+
 ## First-version vast.ai RTX 4090 results (logs in `logs/`)
 
 All tests ran on a vast.ai RTX 4090 24GB (CUDA 12.4, driver 580.126.20).
@@ -128,5 +181,6 @@ Notes:
   run relayed the container's TLS connection through a local TCP relay via an SSH reverse
   tunnel; protocol/TLS still terminated end-to-end between the GPU host and F2Pool.
   For production, use a host/IP with direct F2Pool access or a stable proxy.
-- Default `--batch 4096` (~10GB VRAM) is safe; 8192 works on 24GB but leaves little margin.
+- Default `--batch 4096` is safe (after M2 only ~1.04GiB VRAM); `--batch 65536` uses
+  ~16.66GiB VRAM and reaches 144.5k proof/s on RTX 4090.
 - First version targets only RTX 4090 (`-arch=sm_89`).

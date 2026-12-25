@@ -21,6 +21,8 @@ pub struct GpuTerm {
 }
 
 pub const NO_LC: u32 = u32::MAX;
+pub const BOOL_FLAG: u32 = 0x8000_0000;
+pub const DIRECT_BOOL_FLAG: u32 = 0x4000_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -63,6 +65,11 @@ pub struct CompiledProgram {
     pub terms: Vec<GpuTerm>,
     pub lcs: Vec<GpuLc>,
     pub bit_outs: Vec<GpuBitOut>,
+    pub leaf_desc: Vec<u32>,
+    pub field_count: u32,
+    pub bool_count: u32,
+    pub public_bool_count: u32,
+    pub public_field_count: u32,
     pub public_len: u32,
     pub raw_leaves: u32,
     pub padded_leaves: u32,
@@ -123,6 +130,40 @@ pub fn limbs_to_bigint(l: &[u64; 4]) -> BigUint {
     BigUint::from_bytes_le(&bytes)
 }
 
+/// If these normal-domain limbs encode a boolean field element (0 or 1),
+/// return its compact byte value.
+pub fn bool_from_normal_limbs(limbs: &[u64; 4]) -> Option<u8> {
+    if limbs[1] == 0 && limbs[2] == 0 && limbs[3] == 0 && limbs[0] <= 1 {
+        Some(limbs[0] as u8)
+    } else {
+        None
+    }
+}
+
+fn op_kind(name: &str) -> Result<u32> {
+    Ok(match name {
+        "mul" => 0,
+        "field_inv_or_one" => 1,
+        "ternary" => 2,
+        "bool_and" => 3,
+        "bool_or" => 4,
+        "bool_xor" => 5,
+        "field_neq" => 6,
+        "field_to_bit" => 7,
+        "bool_nand" => 8,
+        "bool_nor" => 9,
+        "udivbit" => 10,
+        "inv" => 11,
+        "div" => 12,
+        "bool_ternary" => 14,
+        other => bail!("unsupported witness op {}", other),
+    })
+}
+
+fn kind_outputs_bool(kind: u32) -> bool {
+    matches!(kind, 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 14)
+}
+
 pub fn parse_field_hex(s: &str) -> Result<BigUint> {
     let v = BigUint::parse_bytes(s.as_bytes(), 16).ok_or_else(|| anyhow!("bad field hex {}", s))?;
     Ok(v % p_big())
@@ -133,18 +174,8 @@ pub fn to_mont_limbs(v_normal: &BigUint) -> [u64; 4] {
     bigint_to_limbs(&m)
 }
 
-/// Canonicalize one linear combination (merge same-leaf terms mod p, fold the
-/// constant into leaf 0), deduplicate it globally, and append its terms/table entry
-/// on first use.
-fn intern_lc(
-    lc: &TraceLc,
-    public_len: u32,
-    p: &BigUint,
-    p_minus_one: &BigUint,
-    terms: &mut Vec<GpuTerm>,
-    lcs: &mut Vec<GpuLc>,
-    lc_map: &mut HashMap<Vec<(u32, [u64; 4])>, u32>,
-) -> Result<u32> {
+/// Canonicalize one LC: merge same-leaf coefficients mod p, fold constants into leaf 0.
+fn canonicalize_lc(lc: &TraceLc, public_len: u32, p: &BigUint) -> Vec<(u32, BigUint)> {
     let mut merged: HashMap<u32, BigUint> = HashMap::new();
     {
         let mut add = |leaf: u32, coeff: &BigUint| {
@@ -171,6 +202,20 @@ fn intern_lc(
         .filter(|(_, v)| !v.is_zero())
         .collect();
     entries.sort_by_key(|(leaf, _)| *leaf);
+    entries
+}
+
+/// Deduplicate a canonical LC and append its terms/table entry on first use.
+/// Terms referencing boolean leaves are tagged with BOOL_FLAG; field leaves use
+/// their compact field slot as the term leaf index.
+fn intern_lc(
+    entries: &[(u32, BigUint)],
+    p_minus_one: &BigUint,
+    leaf_desc: &[u32],
+    terms: &mut Vec<GpuTerm>,
+    lcs: &mut Vec<GpuLc>,
+    lc_map: &mut HashMap<Vec<(u32, [u64; 4])>, u32>,
+) -> Result<u32> {
     let key: Vec<(u32, [u64; 4])> = entries
         .iter()
         .map(|(leaf, coeff)| (*leaf, bigint_to_limbs(coeff)))
@@ -181,18 +226,58 @@ fn intern_lc(
     let id = lcs.len() as u32;
     let start = terms.len() as u32;
     for (leaf, coeff) in entries {
-        if coeff == BigUint::from(1u32) {
-            terms.push(GpuTerm { leaf, kind: 0, c: [0; 4] });
-        } else if coeff == *p_minus_one {
-            terms.push(GpuTerm { leaf, kind: 1, c: [0; 4] });
+        let desc = *leaf_desc
+            .get(*leaf as usize)
+            .ok_or_else(|| anyhow!("LC references unclassified leaf {}", leaf))?;
+        let (storage_leaf, is_bool) = if desc & BOOL_FLAG != 0 {
+            (desc & !BOOL_FLAG, true)
         } else {
-            terms.push(GpuTerm { leaf, kind: 2, c: to_mont_limbs(&coeff) });
-        }
+            (desc, false)
+        };
+        let coeff_kind = if *coeff == BigUint::from(1u32) {
+            0u32
+        } else if *coeff == *p_minus_one {
+            1u32
+        } else {
+            2u32
+        };
+        let kind = if is_bool { coeff_kind | BOOL_FLAG } else { coeff_kind };
+        let c = if coeff_kind == 2 { to_mont_limbs(coeff) } else { [0; 4] };
+        terms.push(GpuTerm { leaf: storage_leaf, kind, c });
     }
     let len = terms.len() as u32 - start;
     lcs.push(GpuLc { start, len });
     lc_map.insert(key, id);
     Ok(id)
+}
+
+/// Compile a boolean operand LC. A single boolean leaf with coefficient +1 is
+/// encoded directly (DIRECT_BOOL_FLAG | bool_slot) so boolean ops only need a
+/// 1-byte load instead of a full Fe LC evaluation + zero test.
+fn intern_bool_operand(
+    lc: &TraceLc,
+    public_len: u32,
+    p: &BigUint,
+    p_minus_one: &BigUint,
+    leaf_desc: &[u32],
+    terms: &mut Vec<GpuTerm>,
+    lcs: &mut Vec<GpuLc>,
+    lc_map: &mut HashMap<Vec<(u32, [u64; 4])>, u32>,
+) -> Result<u32> {
+    let entries = canonicalize_lc(lc, public_len, p);
+    if entries.is_empty() {
+        return Ok(NO_LC);
+    }
+    if entries.len() == 1 {
+        let (leaf, coeff) = &entries[0];
+        let desc = *leaf_desc
+            .get(*leaf as usize)
+            .ok_or_else(|| anyhow!("boolean LC references unclassified leaf {}", leaf))?;
+        if desc & BOOL_FLAG != 0 && *coeff == BigUint::from(1u32) {
+            return Ok(DIRECT_BOOL_FLAG | (desc & !BOOL_FLAG));
+        }
+    }
+    intern_lc(&entries, p_minus_one, leaf_desc, terms, lcs, lc_map)
 }
 
 impl Trace {
@@ -345,88 +430,196 @@ impl Trace {
             pub_vals.push(bigint_to_limbs(&v));
         }
 
+        // Classify every leaf as boolean (compact uint8 storage) or field
+        // (32-byte Montgomery storage). Public leaves are fixed inputs; those
+        // whose sample values are 0/1 are boolean. Private leaves are typed by
+        // their producing op.
+        let mut leaf_is_bool = vec![false; raw_leaves as usize];
+        for leaf in 0..public_len as usize {
+            leaf_is_bool[leaf] = bool_from_normal_limbs(&pub_vals[leaf]).is_some();
+        }
         for op in &self.ops {
-            let kind = match op.op.as_str() {
-                "mul" => 0u32,
-                "field_inv_or_one" => 1,
-                "ternary" | "bool_ternary" => 2,
-                "bool_and" => 3,
-                "bool_or" => 4,
-                "bool_xor" => 5,
-                "field_neq" => 6,
-                "field_to_bit" => 7,
-                "bool_nand" => 8,
-                "bool_nor" => 9,
-                "udivbit" => 10,
-                "inv" => 11,
-                "div" => 12,
-                other => bail!("unsupported witness op {}", other),
-            };
+            let kind = op_kind(&op.op)?;
             let out_leaf = if op.out_is_public {
-                op.out_index as u32
+                op.out_index
             } else {
-                public_len + op.out_index as u32
+                public_len as u64 + op.out_index
             };
+            let out_leaf = u32::try_from(out_leaf)
+                .map_err(|_| anyhow!("output leaf index overflow"))?;
+            if out_leaf as usize >= raw_leaves as usize {
+                bail!("op output leaf {} out of range (raw_leaves={})", out_leaf, raw_leaves);
+            }
+            leaf_is_bool[out_leaf as usize] = kind_outputs_bool(kind);
+        }
+
+        let mut leaf_desc = vec![0u32; raw_leaves as usize];
+        let mut field_count = 0u32;
+        let mut bool_count = 0u32;
+        let mut public_bool_count = 0u32;
+        let mut public_field_count = 0u32;
+        for leaf in 0..raw_leaves as usize {
+            if leaf_is_bool[leaf] {
+                leaf_desc[leaf] = BOOL_FLAG | bool_count;
+                if leaf < public_len as usize {
+                    public_bool_count += 1;
+                }
+                bool_count += 1;
+            } else {
+                leaf_desc[leaf] = field_count;
+                if leaf < public_len as usize {
+                    public_field_count += 1;
+                }
+                field_count += 1;
+            }
+        }
+
+        for op in &self.ops {
+            let kind = op_kind(&op.op)?;
+            let out_leaf = if op.out_is_public {
+                op.out_index
+            } else {
+                public_len as u64 + op.out_index
+            };
+            let out_leaf = u32::try_from(out_leaf)
+                .map_err(|_| anyhow!("output leaf index overflow"))?;
             if !written_leaves.insert(out_leaf) {
                 bail!("trace SSA violation: leaf {} written more than once", out_leaf);
             }
+            let desc = *leaf_desc
+                .get(out_leaf as usize)
+                .ok_or_else(|| anyhow!("output leaf {} out of range", out_leaf))?;
+            if (desc & BOOL_FLAG != 0) != kind_outputs_bool(kind) {
+                bail!(
+                    "leaf {} classification mismatch for op {} (kind {})",
+                    out_leaf,
+                    op.op,
+                    kind
+                );
+            }
+            let out_storage = desc & !BOOL_FLAG;
+
             if kind == 7 {
                 // field_to_bit ops sharing the same canonical input LC are grouped:
                 // evaluate the LC and Montgomery->normal conversion once, then emit
-                // every requested bit into its own output leaf.
+                // every requested bit into its own compact bool leaf slot.
+                let entries = canonicalize_lc(&op.a, public_len, &p);
                 let lid = intern_lc(
-                    &op.a,
-                    public_len,
-                    &p,
+                    &entries,
                     &p_minus_one,
+                    &leaf_desc,
                     &mut terms,
                     &mut lcs,
                     &mut lc_map,
                 )?;
-                let idx = match bit_groups.get(&lid).copied() {
-                    Some(i) => i,
-                    None => {
-                        let i = ops.len();
-                        ops.push(GpuOp {
-                            kind: 13,
-                            out_leaf: 0,
-                            imm: 0,
-                            a_lc: lid,
-                            b_lc: NO_LC,
-                            c_lc: NO_LC,
-                            out_start: 0,
-                            out_count: 0,
-                        });
-                        bit_groups.insert(lid, i);
-                        group_pending.push((i, lid));
-                        i
-                    }
-                };
-                let _ = idx;
-                group_bits.entry(lid).or_default().push(GpuBitOut { out_leaf, bit: op.imm });
+                if !bit_groups.contains_key(&lid) {
+                    let i = ops.len();
+                    ops.push(GpuOp {
+                        kind: 13,
+                        out_leaf: 0,
+                        imm: 0,
+                        a_lc: lid,
+                        b_lc: NO_LC,
+                        c_lc: NO_LC,
+                        out_start: 0,
+                        out_count: 0,
+                    });
+                    bit_groups.insert(lid, i);
+                    group_pending.push((i, lid));
+                }
+                group_bits
+                    .entry(lid)
+                    .or_default()
+                    .push(GpuBitOut { out_leaf: out_storage, bit: op.imm });
                 continue;
             }
+
+            let intern_field = |lc: &TraceLc,
+                                terms: &mut Vec<GpuTerm>,
+                                lcs: &mut Vec<GpuLc>,
+                                lc_map: &mut HashMap<Vec<(u32, [u64; 4])>, u32>|
+             -> Result<u32> {
+                let entries = canonicalize_lc(lc, public_len, &p);
+                intern_lc(&entries, &p_minus_one, &leaf_desc, terms, lcs, lc_map)
+            };
+
             let (a_lc, b_lc, c_lc) = match kind {
-                0 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 12 => {
-                    let a = intern_lc(&op.a, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
-                    let b = intern_lc(&op.b, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                3 | 4 | 5 | 8 | 9 => {
+                    let a = intern_bool_operand(
+                        &op.a,
+                        public_len,
+                        &p,
+                        &p_minus_one,
+                        &leaf_desc,
+                        &mut terms,
+                        &mut lcs,
+                        &mut lc_map,
+                    )?;
+                    let b = intern_bool_operand(
+                        &op.b,
+                        public_len,
+                        &p,
+                        &p_minus_one,
+                        &leaf_desc,
+                        &mut terms,
+                        &mut lcs,
+                        &mut lc_map,
+                    )?;
+                    (a, b, NO_LC)
+                }
+                14 => {
+                    let a = intern_bool_operand(
+                        &op.a,
+                        public_len,
+                        &p,
+                        &p_minus_one,
+                        &leaf_desc,
+                        &mut terms,
+                        &mut lcs,
+                        &mut lc_map,
+                    )?;
+                    let b = intern_bool_operand(
+                        &op.b,
+                        public_len,
+                        &p,
+                        &p_minus_one,
+                        &leaf_desc,
+                        &mut terms,
+                        &mut lcs,
+                        &mut lc_map,
+                    )?;
+                    let c = intern_bool_operand(
+                        &op.c,
+                        public_len,
+                        &p,
+                        &p_minus_one,
+                        &leaf_desc,
+                        &mut terms,
+                        &mut lcs,
+                        &mut lc_map,
+                    )?;
+                    (a, b, c)
+                }
+                0 | 6 | 10 | 12 => {
+                    let a = intern_field(&op.a, &mut terms, &mut lcs, &mut lc_map)?;
+                    let b = intern_field(&op.b, &mut terms, &mut lcs, &mut lc_map)?;
                     (a, b, NO_LC)
                 }
                 1 | 11 => {
-                    let a = intern_lc(&op.a, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                    let a = intern_field(&op.a, &mut terms, &mut lcs, &mut lc_map)?;
                     (a, NO_LC, NO_LC)
                 }
                 2 => {
-                    let a = intern_lc(&op.a, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
-                    let b = intern_lc(&op.b, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
-                    let c = intern_lc(&op.c, public_len, &p, &p_minus_one, &mut terms, &mut lcs, &mut lc_map)?;
+                    let a = intern_field(&op.a, &mut terms, &mut lcs, &mut lc_map)?;
+                    let b = intern_field(&op.b, &mut terms, &mut lcs, &mut lc_map)?;
+                    let c = intern_field(&op.c, &mut terms, &mut lcs, &mut lc_map)?;
                     (a, b, c)
                 }
                 _ => (NO_LC, NO_LC, NO_LC),
             };
             ops.push(GpuOp {
                 kind,
-                out_leaf,
+                out_leaf: out_storage,
                 imm: op.imm,
                 a_lc,
                 b_lc,
@@ -448,6 +641,11 @@ impl Trace {
             terms,
             lcs,
             bit_outs,
+            leaf_desc,
+            field_count,
+            bool_count,
+            public_bool_count,
+            public_field_count,
             public_len,
             raw_leaves,
             padded_leaves: self.padded_leaves,

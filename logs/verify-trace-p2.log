@@ -1,0 +1,15 @@
+===VERIFY_BATCH 1
+[2m2026-12-25T21:07:53.552282Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m CPU reference proof_target=1 (cpu_merkle_ms=18.54)
+[2m2026-12-25T21:07:53.800452Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m GPU run done: proof_target=1 hits=1 elapsed_ms=46.25
+[2m2026-12-25T21:07:53.816396Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-25T21:07:53.816405Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===VERIFY_BATCH 64
+[2m2026-12-25T21:07:55.184615Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m CPU reference proof_target=1 (cpu_merkle_ms=18.49)
+[2m2026-12-25T21:07:55.421259Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m GPU run done: proof_target=1 hits=1 elapsed_ms=46.19
+[2m2026-12-25T21:07:55.437436Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-25T21:07:55.437444Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===VERIFY_BATCH 4096
+[2m2026-12-25T21:07:56.845601Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m CPU reference proof_target=1 (cpu_merkle_ms=18.50)
+[2m2026-12-25T21:07:57.059567Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m GPU run done: proof_target=1 hits=1 elapsed_ms=46.15
+[2m2026-12-25T21:07:57.074780Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-25T21:07:57.074794Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU

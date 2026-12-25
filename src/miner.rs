@@ -1,11 +1,11 @@
 //! F2Pool miner host: stratum TLS handshake, epoch trace capture, GPU job loop,
 //! and hit-only share submission.
 
-use crate::gpu::GpuWorker;
+use crate::gpu::{GpuWorker, PackedPublicLeaves};
 use crate::merkle_cpu;
 use crate::trace::{
-    bigint_to_limbs, load_expected_leaf_file, parse_field_hex, to_mont_limbs, CompiledProgram,
-    Trace, TraceLc, TraceOp,
+    bigint_to_limbs, bool_from_normal_limbs, load_expected_leaf_file, parse_field_hex,
+    to_mont_limbs, CompiledProgram, Trace, TraceLc, TraceOp, BOOL_FLAG,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
@@ -409,6 +409,9 @@ struct EpochContext {
     worker: GpuWorker,
     public_len: u32,
     raw_leaves: u32,
+    public_leaf_desc: Vec<u32>,
+    public_bool_count: u32,
+    public_field_count: u32,
 }
 
 fn build_epoch_context(
@@ -506,15 +509,34 @@ fn build_epoch_context(
     let t1 = Instant::now();
     let compiled = trace.compile()?;
     info!(
-        "compiled epoch program: ops={} terms={} raw_leaves={} compile_ms={}",
+        "compiled epoch program: ops={} terms={} lcs={} raw_leaves={} field_leaves={} bool_leaves={} public_bool={} public_field={} compile_ms={}",
         compiled.ops.len(),
         compiled.terms.len(),
+        compiled.lcs.len(),
         compiled.raw_leaves,
+        compiled.field_count,
+        compiled.bool_count,
+        compiled.public_bool_count,
+        compiled.public_field_count,
         t1.elapsed().as_millis()
     );
+    let public_leaf_desc = compiled.leaf_desc[..compiled.public_len as usize].to_vec();
     let worker = GpuWorker::load(&compiled, batch)?;
-    info!("GPU worker created batch={} epoch_trace_total_ms={}", batch, t0.elapsed().as_millis());
-    Ok(EpochContext { program, worker, public_len: compiled.public_len, raw_leaves: compiled.raw_leaves })
+    info!(
+        "GPU worker created batch={} requested_batch={} epoch_trace_total_ms={}",
+        worker.batch,
+        batch,
+        t0.elapsed().as_millis()
+    );
+    Ok(EpochContext {
+        program,
+        worker,
+        public_len: compiled.public_len,
+        raw_leaves: compiled.raw_leaves,
+        public_leaf_desc,
+        public_bool_count: compiled.public_bool_count,
+        public_field_count: compiled.public_field_count,
+    })
 }
 
 /// Generate the 501 public leaf field values (normal domain) for a given counter.
@@ -573,18 +595,23 @@ fn pack_batch_public_leaves(
     epoch_hash: BlockHash,
     pool_address: Address<Network>,
     counters: &[u64],
-) -> Result<Vec<u64>> {
+) -> Result<PackedPublicLeaves> {
     let n = counters.len();
     let nl = ctx.public_len as usize;
-    let mut buf = vec![0u64; nl * n * 4];
+    let nb = ctx.public_bool_count as usize;
+    let nf = ctx.public_field_count as usize;
+    let mut bools = vec![0u8; nb * n];
+    let mut fields = vec![0u64; nf * n * 4];
     let r_limbs = bigint_to_limbs(&crate::trace::r_big());
     let zero = [0u64; 4];
     let one = [1u64, 0, 0, 0];
     // Parallelize across CPU cores; each worker writes disjoint witness columns.
     let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(24).min(n);
     let chunk = (n + threads - 1) / threads.max(1);
-    let base_ptr = buf.as_mut_ptr() as usize;
+    let bools_ptr = bools.as_mut_ptr() as usize;
+    let fields_ptr = fields.as_mut_ptr() as usize;
     let program = &ctx.program;
+    let public_leaf_desc = &ctx.public_leaf_desc;
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::new();
         for t in 0..threads {
@@ -596,7 +623,8 @@ fn pack_batch_public_leaves(
             let counters = &counters[start..end];
             let r_limbs = r_limbs;
             handles.push(scope.spawn(move || -> Result<()> {
-                let ptr = base_ptr as *mut u64;
+                let bptr = bools_ptr as *mut u8;
+                let fptr = fields_ptr as *mut u64;
                 for (idx, &counter) in counters.iter().enumerate() {
                     let w = start + idx;
                     let normal = public_leaves_for_counter(program, epoch_hash, pool_address, counter)?;
@@ -604,16 +632,40 @@ fn pack_batch_public_leaves(
                         bail!("public leaves len {} != {}", normal.len(), nl);
                     }
                     for leaf in 0..nl {
-                        let m = if normal[leaf] == zero {
-                            zero
-                        } else if normal[leaf] == one {
-                            r_limbs
+                        let desc = *public_leaf_desc
+                            .get(leaf)
+                            .ok_or_else(|| anyhow!("public leaf {} missing descriptor", leaf))?;
+                        if desc & BOOL_FLAG != 0 {
+                            let slot = (desc & !BOOL_FLAG) as usize;
+                            if slot >= nb {
+                                bail!("public bool leaf {} slot {} >= {}", leaf, slot, nb);
+                            }
+                            let b = bool_from_normal_limbs(&normal[leaf]).ok_or_else(|| {
+                                anyhow!(
+                                    "public boolean leaf {} has non-boolean value {:x?}",
+                                    leaf,
+                                    normal[leaf]
+                                )
+                            })?;
+                            unsafe {
+                                *bptr.add(slot * n + w) = b;
+                            }
                         } else {
-                            to_mont_limbs(&crate::trace::limbs_to_bigint(&normal[leaf]))
-                        };
-                        let off = (leaf * n + w) * 4;
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(m.as_ptr(), ptr.add(off), 4);
+                            let slot = desc as usize;
+                            if slot >= nf {
+                                bail!("public field leaf {} slot {} >= {}", leaf, slot, nf);
+                            }
+                            let m = if normal[leaf] == zero {
+                                zero
+                            } else if normal[leaf] == one {
+                                r_limbs
+                            } else {
+                                to_mont_limbs(&crate::trace::limbs_to_bigint(&normal[leaf]))
+                            };
+                            let off = (slot * n + w) * 4;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(m.as_ptr(), fptr.add(off), 4);
+                            }
                         }
                     }
                 }
@@ -628,7 +680,7 @@ fn pack_batch_public_leaves(
         }
         Ok(())
     })?;
-    Ok(buf)
+    Ok(PackedPublicLeaves { bools, fields })
 }
 
 pub fn run_verify_epoch(epoch_hash_hex: &str, address_str: &str, counter: u64) -> Result<()> {
@@ -683,22 +735,10 @@ pub fn run_verify_epoch(epoch_hash_hex: &str, address_str: &str, counter: u64) -
     );
     let worker = GpuWorker::load(&compiled, 1)?;
     let normals = public_leaves_for_counter(&program, epoch_hash, address, counter)?;
-    let nl = compiled.public_len as usize;
-    let r_limbs = bigint_to_limbs(&crate::trace::r_big());
-    let zero = [0u64; 4];
-    let one = [1u64, 0, 0, 0];
-    let mut pub_mont = vec![0u64; nl * 4];
-    for leaf in 0..nl {
-        let m = if normals[leaf] == zero {
-            zero
-        } else if normals[leaf] == one {
-            r_limbs
-        } else {
-            to_mont_limbs(&crate::trace::limbs_to_bigint(&normals[leaf]))
-        };
-        pub_mont[leaf * 4..leaf * 4 + 4].copy_from_slice(&m);
-    }
-    let res = worker.run(&pub_mont, &[counter], 0, 0, true)?;
+    let pub_leaves = worker.pack_public_leaves(&normals, 1, |v| {
+        to_mont_limbs(&crate::trace::limbs_to_bigint(v))
+    })?;
+    let res = worker.run(&pub_leaves, &[counter], 0, 0, true)?;
     let gpu_target = res.proof_targets.first().copied().unwrap_or(0);
 
     // Compare every raw leaf against trace values (trace sample used the same counter).

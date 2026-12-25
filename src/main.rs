@@ -139,10 +139,15 @@ fn cmd_verify_trace(trace_path: &PathBuf, expected_path: &PathBuf, batch: u32) -
     let t1 = Instant::now();
     let program = trace.compile()?;
     info!(
-        "compiled program: ops={} terms={} raw_leaves={} compile_ms={}",
+        "compiled program: ops={} terms={} lcs={} raw_leaves={} field_leaves={} bool_leaves={} public_bool={} public_field={} compile_ms={}",
         program.ops.len(),
         program.terms.len(),
+        program.lcs.len(),
         program.raw_leaves,
+        program.field_count,
+        program.bool_count,
+        program.public_bool_count,
+        program.public_field_count,
         t1.elapsed().as_millis()
     );
 
@@ -158,14 +163,14 @@ fn cmd_verify_trace(trace_path: &PathBuf, expected_path: &PathBuf, batch: u32) -
 
     // GPU verify with batch=1 (batch param is max; we run 1 witness).
     let worker = GpuWorker::load(&program, batch.max(1))?;
-    let pub_mont = worker.pack_public_leaves(
+    let pub_leaves = worker.pack_public_leaves(
         &program.public_leaf_values_normal,
         1,
         |v| to_mont_limbs(&trace::limbs_to_bigint(v)),
-    );
+    )?;
     let counters = vec![0u64];
     let t2 = Instant::now();
-    let res = worker.run(&pub_mont, &counters, 0, 0, true)?;
+    let res = worker.run(&pub_leaves, &counters, 0, 0, true)?;
     let gpu_ms = t2.elapsed().as_secs_f64() * 1000.0;
     info!(
         "GPU run done: proof_target={} hits={} elapsed_ms={:.2}",
@@ -246,30 +251,37 @@ fn cmd_bench_trace(trace_path: &PathBuf, batch: u32, iters: u32) -> Result<()> {
     let trace = Trace::parse(trace_path)?;
     let program = trace.compile()?;
     info!(
-        "bench: ops={} terms={} raw_leaves={} batch={} iters={}",
+        "bench: ops={} terms={} lcs={} raw_leaves={} field_leaves={} bool_leaves={} batch={} iters={}",
         program.ops.len(),
         program.terms.len(),
+        program.lcs.len(),
         program.raw_leaves,
+        program.field_count,
+        program.bool_count,
         batch,
         iters
     );
     let worker = GpuWorker::load(&program, batch)?;
-    let pub_mont = worker.pack_public_leaves(
+    let eff_batch = worker.batch.max(1);
+    if eff_batch != batch {
+        info!("adaptive batch clamped: requested={} effective={}", batch, eff_batch);
+    }
+    let pub_leaves = worker.pack_public_leaves(
         &program.public_leaf_values_normal,
-        batch,
+        eff_batch,
         |v| to_mont_limbs(&trace::limbs_to_bigint(v)),
-    );
-    let counters: Vec<u64> = (0..batch as u64).collect();
+    )?;
+    let counters: Vec<u64> = (0..eff_batch as u64).collect();
     // warmup
     let t0 = Instant::now();
-    let _ = worker.run(&pub_mont, &counters, u64::MAX, 0, false)?;
+    let _ = worker.run(&pub_leaves, &counters, u64::MAX, 0, false)?;
     info!("warmup done in {:.3}s", t0.elapsed().as_secs_f64());
     let start = Instant::now();
     for _ in 0..iters.max(1) {
-        let _ = worker.run(&pub_mont, &counters, u64::MAX, 0, false)?;
+        let _ = worker.run(&pub_leaves, &counters, u64::MAX, 0, false)?;
     }
     let elapsed = start.elapsed().as_secs_f64();
-    let proofs = (batch as f64) * (iters.max(1) as f64);
+    let proofs = (eff_batch as f64) * (iters.max(1) as f64);
     info!(
         "BENCH RESULT: proofs={} elapsed={:.3}s rate={:.2} proof/s",
         proofs as u64,
