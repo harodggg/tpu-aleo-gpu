@@ -1,0 +1,18 @@
+[2m2026-12-26T01:50:47.542720Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=131072 elapsed=0.134s rate=975320.59 proof/s
+[2m2026-12-26T01:50:47.542738Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=18.927
+[2m2026-12-26T01:50:47.542740Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE materialize avg_ms=14.923
+[2m2026-12-26T01:50:47.542741Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE bottom_hash avg_ms=8.310
+[2m2026-12-26T01:50:47.542742Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE parent_hash avg_ms=23.954
+[2m2026-12-26T01:50:47.542744Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=67.160
+[2m2026-12-26T01:50:49.763659Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=131072 elapsed=0.131s rate=1001533.08 proof/s
+[2m2026-12-26T01:50:49.763684Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=38.475
+[2m2026-12-26T01:50:49.763685Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE materialize avg_ms=27.975
+[2m2026-12-26T01:50:49.763686Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE bottom_hash avg_ms=16.158
+[2m2026-12-26T01:50:49.763687Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE parent_hash avg_ms=46.261
+[2m2026-12-26T01:50:49.763689Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=130.832
+[2m2026-12-26T01:50:51.281303Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=131072 elapsed=0.077s rate=1699386.52 proof/s
+[2m2026-12-26T01:50:51.281315Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=11.695
+[2m2026-12-26T01:50:51.281316Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE materialize avg_ms=8.973
+[2m2026-12-26T01:50:51.281318Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE bottom_hash avg_ms=4.865
+[2m2026-12-26T01:50:51.281319Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE parent_hash avg_ms=11.930
+[2m2026-12-26T01:50:51.281321Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=38.530

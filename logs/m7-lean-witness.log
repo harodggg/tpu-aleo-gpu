@@ -1,0 +1,22 @@
+===V64
+[2m2026-12-26T02:15:37.376655Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-26T02:15:37.376667Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===V4096
+[2m2026-12-26T02:15:38.770210Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-26T02:15:38.770222Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===1_base
+[2m2026-12-26T02:15:40.445538Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=196608 elapsed=0.104s rate=1893985.77 proof/s
+[2m2026-12-26T02:15:40.445556Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=52.700
+[2m2026-12-26T02:15:40.445561Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=103.782
+===1_lean
+[2m2026-12-26T02:15:42.138276Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=196608 elapsed=0.097s rate=2026046.92 proof/s
+[2m2026-12-26T02:15:42.138295Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=58.803
+[2m2026-12-26T02:15:42.138300Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=97.015
+===2_base
+[2m2026-12-26T02:15:43.853057Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=196608 elapsed=0.098s rate=1999208.26 proof/s
+[2m2026-12-26T02:15:43.853076Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=49.940
+[2m2026-12-26T02:15:43.853082Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=98.319
+===2_lean
+[2m2026-12-26T02:15:45.576855Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=196608 elapsed=0.097s rate=2024462.00 proof/s
+[2m2026-12-26T02:15:45.576880Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=58.076
+[2m2026-12-26T02:15:45.576886Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=97.092

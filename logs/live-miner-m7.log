@@ -1,0 +1,30 @@
+2026-12-26T02:19:54.230654Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=81.5 gpu_ms=172.4 rate=1138919.7 proof/s job=V12hIvOoGl
+2026-12-26T02:19:59.238752Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=85.5 gpu_ms=171.5 rate=1138492.0 proof/s job=V12hIvOoGl
+2026-12-26T02:20:03.903314Z  INFO aleo_gpu_prover::miner: GLOBAL stats worker=harodggg.gpu attempts=201916416 (+11403264) rate=1140171.7235 attempts/s = 1.1402 Mproof/s | shares_found=15 accepted=15 rejected=0 | gpu_batch=196608
+2026-12-26T02:20:04.248582Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=87.3 gpu_ms=172.9 rate=1138097.8 proof/s job=V12hIvOoGl
+2026-12-26T02:20:07.965566Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=25 worker=harodggg.gpu job=V12hIvOoGl counter=67676089546113 counter_text=3d8d1146f581 proof_target=22101231 target=16777216
+2026-12-26T02:20:09.260259Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=79.7 gpu_ms=172.4 rate=1137679.8 proof/s job=V12hIvOoGl
+2026-12-26T02:20:35.786090Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=80.7 gpu_ms=172.4 rate=538299.3 proof/s job=Tg8RpFqGoQ
+2026-12-26T02:20:38.072992Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=10 worker=harodggg.gpu job=Tg8RpFqGoQ counter=45127487383365 counter_text=290b0fdae745 proof_target=17445234 target=8388608
+2026-12-26T02:20:40.674021Z  INFO aleo_gpu_prover::miner: GLOBAL stats worker=harodggg.gpu attempts=8257536 (+8257536) rate=825636.9705 attempts/s = 825.6370 Kproof/s | shares_found=1 accepted=1 rejected=0 | gpu_batch=196608
+2026-12-26T02:20:40.957112Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=81.1 gpu_ms=172.0 rate=1140642.2 proof/s job=Tg8RpFqGoQ
+2026-12-26T02:20:42.556242Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=11 worker=harodggg.gpu job=Tg8RpFqGoQ counter=45127492425836 counter_text=290b1027d86c proof_target=10381950 target=8388608
+2026-12-26T02:20:45.960025Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=80.8 gpu_ms=171.8 rate=1139672.3 proof/s job=Tg8RpFqGoQ
+2026-12-26T02:20:50.674919Z  INFO aleo_gpu_prover::miner: GLOBAL stats worker=harodggg.gpu attempts=19660800 (+11403264) rate=1140224.2435 attempts/s = 1.1402 Mproof/s | shares_found=2 accepted=2 rejected=0 | gpu_batch=196608
+2026-12-26T02:20:50.961075Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=80.0 gpu_ms=172.8 rate=1140096.3 proof/s job=Tg8RpFqGoQ
+2026-12-26T02:20:55.965082Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=80.8 gpu_ms=172.7 rate=1139422.7 proof/s job=Tg8RpFqGoQ
+2026-12-26T02:21:00.676002Z  INFO aleo_gpu_prover::miner: GLOBAL stats worker=harodggg.gpu attempts=31064064 (+11403264) rate=1140201.2521 attempts/s = 1.1402 Mproof/s | shares_found=2 accepted=2 rejected=0 | gpu_batch=196608
+2026-12-26T02:21:00.970889Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=81.2 gpu_ms=172.2 rate=1139012.6 proof/s job=Tg8RpFqGoQ
+2026-12-26T02:21:03.261991Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=12 worker=harodggg.gpu job=Tg8RpFqGoQ counter=45127516093579 counter_text=290b1190fc8b proof_target=12732100 target=8388608
+2026-12-26T02:21:05.974676Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=80.8 gpu_ms=172.4 rate=1139470.4 proof/s job=Tg8RpFqGoQ
+2026-12-26T02:21:07.925992Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=13 worker=harodggg.gpu job=Tg8RpFqGoQ counter=45127521270930 counter_text=290b11dffc92 proof_target=11923395 target=8388608
+2026-12-26T02:21:10.677011Z  INFO aleo_gpu_prover::miner: GLOBAL stats worker=harodggg.gpu attempts=42467328 (+11403264) rate=1140211.3506 attempts/s = 1.1402 Mproof/s | shares_found=4 accepted=4 rejected=0 | gpu_batch=196608
+2026-12-26T02:21:10.980638Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=80.2 gpu_ms=172.0 rate=1138977.0 proof/s job=Tg8RpFqGoQ
+2026-12-26T02:21:13.272661Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=14 worker=harodggg.gpu job=Tg8RpFqGoQ counter=45127527391451 counter_text=290b123d60db proof_target=14006059 target=8388608
+2026-12-26T02:21:37.605752Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=81.2 gpu_ms=172.1 rate=545346.7 proof/s job=Tg60jA1Ij0
+2026-12-26T02:21:40.437850Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=10 worker=harodggg.gpu job=Tg60jA1Ij0 counter=184042110176313 counter_text=a762a499cc39 proof_target=13396672 target=8388608
+2026-12-26T02:21:41.644126Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=11 worker=harodggg.gpu job=Tg60jA1Ij0 counter=184042111588616 counter_text=a762a4af5908 proof_target=55918781 target=8388608
+2026-12-26T02:21:41.991035Z  INFO aleo_gpu_prover::miner: SHARE ACCEPTED id=12 worker=harodggg.gpu job=Tg60jA1Ij0 counter=184042111958176 counter_text=a762a4b4fca0 proof_target=80833412 target=8388608
+2026-12-26T02:21:42.558633Z  INFO aleo_gpu_prover::miner: GLOBAL stats worker=harodggg.gpu attempts=8257536 (+8257536) rate=825728.0846 attempts/s = 825.7281 Kproof/s | shares_found=3 accepted=3 rejected=0 | gpu_batch=196608
+2026-12-26T02:21:42.608594Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=81.4 gpu_ms=173.2 rate=1139687.8 proof/s job=Tg60jA1Ij0
+2026-12-26T02:21:47.779238Z  INFO aleo_gpu_prover::miner: GPU WORKER stats worker=harodggg.gpu batch=196608 pack_ms=81.3 gpu_ms=172.0 rate=1140725.6 proof/s job=Tg60jA1Ij0

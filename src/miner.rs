@@ -404,6 +404,35 @@ fn trace_from_tape(tape: &snarkvm_circuit_environment::TraceTape) -> Result<Trac
     Ok(Trace { padded_leaves: padded, public_values, private_values, public_len, ops })
 }
 
+#[derive(Clone, Copy)]
+enum InputBitsKind {
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+}
+
+enum InputLeafMap {
+    Field { slot: usize },
+    Bits { kind: InputBitsKind, slots: Vec<u32> },
+}
+
+struct PublicPackMeta {
+    /// Concatenated bytes: epoch_hash[0..8] || address bytes_le (SHA256d prefix).
+    prefix: Vec<u8>,
+    /// Per input register: where its literal's field/bits land in public leaf storage.
+    maps: Vec<InputLeafMap>,
+    p: num_bigint::BigUint,
+    r: num_bigint::BigUint,
+    r_limbs: [u64; 4],
+    zero: [u64; 4],
+    one: [u64; 4],
+    /// Bool storage slot for the constant-one leaf 0.
+    const_bool_slot: u32,
+}
+
 struct EpochContext {
     program: EpochProgram<Network>,
     worker: GpuWorker,
@@ -412,6 +441,7 @@ struct EpochContext {
     public_leaf_desc: Vec<u32>,
     public_bool_count: u32,
     public_field_count: u32,
+    pack_meta: PublicPackMeta,
 }
 
 fn build_epoch_context(
@@ -528,6 +558,13 @@ fn build_epoch_context(
         t1.elapsed().as_millis()
     );
     let public_leaf_desc = compiled.leaf_desc[..compiled.public_len as usize].to_vec();
+    let pack_meta = build_public_pack_meta(
+        &program,
+        epoch_hash,
+        pool_address,
+        &public_leaf_desc,
+        compiled.public_len,
+    )?;
     let worker = GpuWorker::load(&compiled, batch)?;
     info!(
         "GPU worker created batch={} requested_batch={} epoch_trace_total_ms={}",
@@ -535,6 +572,23 @@ fn build_epoch_context(
         batch,
         t0.elapsed().as_millis()
     );
+    // Validate the fast direct packer against the reference public leaf path.
+    for &test_counter in &[0u64, 1u64, 0x1234_5678u64] {
+        let normals = public_leaves_for_counter(&program, epoch_hash, pool_address, test_counter)?;
+        let reference = worker.pack_public_leaves(&normals, 1, |v| {
+            to_mont_limbs(&crate::trace::limbs_to_bigint(v))
+        })?;
+        let fast = pack_batch_public_leaves(
+            &program,
+            &pack_meta,
+            compiled.public_bool_count,
+            compiled.public_field_count,
+            &[test_counter],
+        )?;
+        if fast.bools != reference.bools || fast.fields != reference.fields {
+            bail!("fast public pack mismatch at counter {}", test_counter);
+        }
+    }
     Ok(EpochContext {
         program,
         worker,
@@ -543,6 +597,109 @@ fn build_epoch_context(
         public_leaf_desc,
         public_bool_count: compiled.public_bool_count,
         public_field_count: compiled.public_field_count,
+        pack_meta,
+    })
+}
+
+fn build_public_pack_meta(
+    program: &EpochProgram<Network>,
+    epoch_hash: BlockHash,
+    pool_address: Address<Network>,
+    public_leaf_desc: &[u32],
+    public_len: u32,
+) -> Result<PublicPackMeta> {
+    use snarkvm_console_network::prelude::{ToBits, ToBytes};
+
+    let mut prefix = Vec::new();
+    let eh_bytes = epoch_hash.to_bytes_le()?;
+    prefix.extend_from_slice(&eh_bytes[..8]);
+    prefix.extend_from_slice(&pool_address.to_bytes_le()?);
+
+    let mut sample_rng = ChaChaRng::seed_from_u64(0);
+    let sample_inputs = program.construct_inputs(&mut sample_rng)?;
+    let mut maps = Vec::with_capacity(sample_inputs.len());
+    let mut leaf = 1usize;
+    for input in &sample_inputs {
+        let value = match input {
+            snarkvm_console_program::Value::Plaintext(
+                snarkvm_console_program::Plaintext::Literal(lit, _),
+            ) => lit,
+            _ => bail!("unexpected non-literal input"),
+        };
+        match value {
+            snarkvm_console_program::Literal::Field(_) => {
+                let desc = *public_leaf_desc
+                    .get(leaf)
+                    .ok_or_else(|| anyhow!("public field leaf {} missing", leaf))?;
+                if desc & BOOL_FLAG != 0 {
+                    bail!("public field leaf {} classified as bool", leaf);
+                }
+                maps.push(InputLeafMap::Field { slot: desc as usize });
+                leaf += 1;
+            }
+            snarkvm_console_program::Literal::Boolean(_)
+            | snarkvm_console_program::Literal::I8(_)
+            | snarkvm_console_program::Literal::I16(_)
+            | snarkvm_console_program::Literal::I32(_)
+            | snarkvm_console_program::Literal::I64(_)
+            | snarkvm_console_program::Literal::I128(_) => {
+                let kind = match value {
+                    snarkvm_console_program::Literal::Boolean(_) => InputBitsKind::Bool,
+                    snarkvm_console_program::Literal::I8(_) => InputBitsKind::I8,
+                    snarkvm_console_program::Literal::I16(_) => InputBitsKind::I16,
+                    snarkvm_console_program::Literal::I32(_) => InputBitsKind::I32,
+                    snarkvm_console_program::Literal::I64(_) => InputBitsKind::I64,
+                    snarkvm_console_program::Literal::I128(_) => InputBitsKind::I128,
+                    _ => unreachable!(),
+                };
+                let width = match kind {
+                    InputBitsKind::Bool => 1,
+                    InputBitsKind::I8 => 8,
+                    InputBitsKind::I16 => 16,
+                    InputBitsKind::I32 => 32,
+                    InputBitsKind::I64 => 64,
+                    InputBitsKind::I128 => 128,
+                };
+                let bits = value.to_bits_le();
+                if bits.len() != width {
+                    bail!("public input bit width {} != expected {}", bits.len(), width);
+                }
+                let mut slots = Vec::with_capacity(width);
+                for _ in 0..width {
+                    let desc = *public_leaf_desc
+                        .get(leaf)
+                        .ok_or_else(|| anyhow!("public bool leaf {} missing", leaf))?;
+                    if desc & BOOL_FLAG == 0 {
+                        bail!("public bool leaf {} classified as field", leaf);
+                    }
+                    slots.push(desc & !BOOL_FLAG);
+                    leaf += 1;
+                }
+                maps.push(InputLeafMap::Bits { kind, slots });
+            }
+            _ => bail!("unsupported input literal type"),
+        }
+    }
+    if leaf != public_len as usize {
+        bail!("public pack mapping covered {} leaves, expected {}", leaf, public_len);
+    }
+    let leaf0_desc = *public_leaf_desc.first().ok_or_else(|| anyhow!("missing public leaf 0"))?;
+    if leaf0_desc & BOOL_FLAG == 0 {
+        bail!("public constant-one leaf 0 is not boolean");
+    }
+    let const_bool_slot = leaf0_desc & !BOOL_FLAG;
+    let p = crate::trace::p_big();
+    let r = crate::trace::r_big();
+    let r_limbs = bigint_to_limbs(&r);
+    Ok(PublicPackMeta {
+        prefix,
+        maps,
+        p,
+        r,
+        r_limbs,
+        zero: [0u64; 4],
+        one: [1u64, 0, 0, 0],
+        const_bool_slot,
     })
 }
 
@@ -597,35 +754,33 @@ pub fn public_leaves_for_counter(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pack_batch_public_leaves(
-    program: &EpochProgram<Network>,
-    public_leaf_desc: &[u32],
-    public_len: u32,
+    _program: &EpochProgram<Network>,
+    meta: &PublicPackMeta,
     public_bool_count: u32,
     public_field_count: u32,
-    epoch_hash: BlockHash,
-    pool_address: Address<Network>,
     counters: &[u64],
 ) -> Result<PackedPublicLeaves> {
+    use rand::RngExt;
+    use snarkvm_console_network::prelude::ToBytes;
+    use snarkvm_console_types::prelude::{Field, Uniform};
+
     let n = counters.len();
     let nwords = (n + 31) / 32;
-    let nl = public_len as usize;
     let nb = public_bool_count as usize;
     let nf = public_field_count as usize;
     let mut bools = vec![0u32; nb * nwords];
     let mut fields = vec![0u64; nf * n * 4];
-    let r_limbs = bigint_to_limbs(&crate::trace::r_big());
-    let zero = [0u64; 4];
-    let one = [1u64, 0, 0, 0];
     // Parallelize across CPU cores; each worker owns whole 32-witness bool words so
     // it can build bit-packed bool columns locally and publish disjoint word ranges.
-    let raw_threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(24).min(n).max(1);
+    let avail = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+    let raw_threads = (avail + 1).min(24).min(n).max(1);
     let chunk_words = ((n + raw_threads - 1) / raw_threads + 31) / 32;
     let chunk = chunk_words * 32;
     let threads = (n + chunk - 1) / chunk;
     let bools_ptr = bools.as_mut_ptr() as usize;
     let fields_ptr = fields.as_mut_ptr() as usize;
+    let n_maps = meta.maps.len();
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::new();
         for t in 0..threads {
@@ -635,64 +790,117 @@ fn pack_batch_public_leaves(
                 continue;
             }
             let counters = &counters[start..end];
-            let r_limbs = r_limbs;
             let word0 = start / 32;
             let local_nwords = (end - start + 31) / 32;
             handles.push(scope.spawn(move || -> Result<()> {
                 let fptr = fields_ptr as *mut u64;
                 let mut local_bools = vec![0u32; nb * local_nwords];
-                for (idx, &counter) in counters.iter().enumerate() {
-                    let w = start + idx;
-                    let lw = idx;
-                    let lword = lw >> 5;
-                    let bit = 1u32 << (lw & 31);
-                    let normal = public_leaves_for_counter(program, epoch_hash, pool_address, counter)?;
-                    if normal.len() != nl {
-                        bail!("public leaves len {} != {}", normal.len(), nl);
+                let prefix_len = meta.prefix.len();
+                let mut buf = meta.prefix.clone();
+                buf.reserve(8);
+                let mut bytes: Vec<u8> = Vec::with_capacity(32);
+                // Stage integer/boolean literals for 32 witnesses, then transpose
+                // them into one packed u32 word per bool slot (one store instead
+                // of 32 read-modify-writes).
+                let mut raw_vals = vec![0u128; n_maps * 32];
+                for lw in 0..local_nwords {
+                    let base = start + lw * 32;
+                    let count = (end - base).min(32);
+                    let mask = if count == 32 { u32::MAX } else { (1u32 << count) - 1 };
+                    local_bools[meta.const_bool_slot as usize * local_nwords + lw] = mask;
+                    for j in 0..count {
+                        let counter = counters[lw * 32 + j];
+                        let w = base + j;
+                        buf.truncate(prefix_len);
+                        buf.extend_from_slice(&counter.to_le_bytes());
+                        let id = snarkvm_algorithms::crypto_hash::sha256d_to_u64(&buf);
+                        let mut rng = ChaChaRng::seed_from_u64(id);
+                        for (mi, map) in meta.maps.iter().enumerate() {
+                            match map {
+                                InputLeafMap::Field { slot } => {
+                                    let field = Field::<Network>::rand(&mut rng);
+                                    let mut normal = [0u64; 4];
+                                    let mut zero = true;
+                                    {
+                                        bytes.clear();
+                                        field.write_le(&mut bytes)?;
+                                        bytes.resize(32, 0);
+                                        for i in 0..4 {
+                                            normal[i] = u64::from_le_bytes(
+                                                bytes[i * 8..(i + 1) * 8].try_into().unwrap(),
+                                            );
+                                            zero &= normal[i] == 0;
+                                        }
+                                    }
+                                    if zero {
+                                        bail!("invalid zero field input");
+                                    }
+                                    let m = if normal == meta.zero {
+                                        meta.zero
+                                    } else if normal == meta.one {
+                                        meta.r_limbs
+                                    } else {
+                                        let v = crate::trace::limbs_to_bigint(&normal);
+                                        let mm = (v * &meta.r) % &meta.p;
+                                        bigint_to_limbs(&mm)
+                                    };
+                                    let off = (*slot * n + w) * 4;
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(m.as_ptr(), fptr.add(off), 4);
+                                    }
+                                }
+                                InputLeafMap::Bits { kind, .. } => {
+                                    let raw: u128 = match kind {
+                                        InputBitsKind::Bool => {
+                                            let v: bool = rng.random();
+                                            v as u128
+                                        }
+                                        InputBitsKind::I8 => {
+                                            let v: i8 = rng.random();
+                                            (v as u8) as u128
+                                        }
+                                        InputBitsKind::I16 => {
+                                            let v: i16 = rng.random();
+                                            (v as u16) as u128
+                                        }
+                                        InputBitsKind::I32 => {
+                                            let v: i32 = rng.random();
+                                            (v as u32) as u128
+                                        }
+                                        InputBitsKind::I64 => {
+                                            let v: i64 = rng.random();
+                                            (v as u64) as u128
+                                        }
+                                        InputBitsKind::I128 => {
+                                            let v: i128 = rng.random();
+                                            v as u128
+                                        }
+                                    };
+                                    raw_vals[mi * 32 + j] = raw;
+                                }
+                            }
+                        }
                     }
-                    for leaf in 0..nl {
-                        let desc = *public_leaf_desc
-                            .get(leaf)
-                            .ok_or_else(|| anyhow!("public leaf {} missing descriptor", leaf))?;
-                        if desc & BOOL_FLAG != 0 {
-                            let slot = (desc & !BOOL_FLAG) as usize;
-                            if slot >= nb {
-                                bail!("public bool leaf {} slot {} >= {}", leaf, slot, nb);
-                            }
-                            let b = bool_from_normal_limbs(&normal[leaf]).ok_or_else(|| {
-                                anyhow!(
-                                    "public boolean leaf {} has non-boolean value {:x?}",
-                                    leaf,
-                                    normal[leaf]
-                                )
-                            })?;
-                            if b != 0 {
-                                local_bools[slot * local_nwords + lword] |= bit;
-                            }
-                        } else {
-                            let slot = desc as usize;
-                            if slot >= nf {
-                                bail!("public field leaf {} slot {} >= {}", leaf, slot, nf);
-                            }
-                            let m = if normal[leaf] == zero {
-                                zero
-                            } else if normal[leaf] == one {
-                                r_limbs
-                            } else {
-                                to_mont_limbs(&crate::trace::limbs_to_bigint(&normal[leaf]))
-                            };
-                            let off = (slot * n + w) * 4;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(m.as_ptr(), fptr.add(off), 4);
+                    for (mi, map) in meta.maps.iter().enumerate() {
+                        if let InputLeafMap::Bits { slots, .. } = map {
+                            for (i, &slot) in slots.iter().enumerate() {
+                                let mut word = 0u32;
+                                for j in 0..count {
+                                    let bit = ((raw_vals[mi * 32 + j] >> i) & 1) as u32;
+                                    word |= bit << j;
+                                }
+                                local_bools[slot as usize * local_nwords + lw] = word;
                             }
                         }
                     }
                 }
+                // Word-major layout: one row of all bool slots per 32-witness
+                // word, so a warp's bool accesses stay contiguous in memory.
                 let bptr = bools_ptr as *mut u32;
                 for slot in 0..nb {
                     for k in 0..local_nwords {
                         unsafe {
-                            *bptr.add(slot * nwords + word0 + k) =
+                            *bptr.add((word0 + k) * nb + slot) =
                                 local_bools[slot * local_nwords + k];
                         }
                     }
@@ -723,6 +931,11 @@ pub fn run_verify_epoch(epoch_hash_hex: &str, address_str: &str, counter: u64) -
     let (leaves_res, _stats, tape) = with_trace_tape(0, || program.to_leaves::<AleoV0>(inputs));
     let leaves_snarkvm = leaves_res?;
     let trace = trace_from_tape(&tape)?;
+    if let Ok(p) = std::env::var("ALEO_DUMP_TRACE") {
+        let path = PathBuf::from(&p);
+        trace.write_zput1(&path)?;
+        info!("dumped trace to {}", path.display());
+    }
     // Stock (constraint-enforcing) synthesis reference for the same inputs.
     let stock_leaves = {
         let mut rng2 = ChaChaRng::seed_from_u64(*partial.id());
@@ -1240,12 +1453,9 @@ fn mining_loop(
             let t_pack = Instant::now();
             let buf = pack_batch_public_leaves(
                 &ctx.program,
-                &ctx.public_leaf_desc,
-                ctx.public_len,
+                &ctx.pack_meta,
                 ctx.public_bool_count,
                 ctx.public_field_count,
-                job.epoch_hash,
-                job.pool_address,
                 &counters,
             )?;
             let ms = t_pack.elapsed().as_secs_f64() * 1000.0;
@@ -1255,36 +1465,34 @@ fn mining_loop(
         let next_start = counter.wrapping_add(cur_batch as u64);
         let mut next_counters: Vec<u64> = (0..cur_batch as u64).map(|i| next_start.wrapping_add(i)).collect();
         let program_ref = &ctx.program;
-        let desc_ref = &ctx.public_leaf_desc;
-        let public_len = ctx.public_len;
+        let meta_ref = &ctx.pack_meta;
         let public_bool_count = ctx.public_bool_count;
         let public_field_count = ctx.public_field_count;
-        let epoch_hash = job.epoch_hash;
-        let pool_address = job.pool_address;
         let worker_ref = &ctx.worker;
-        let t_run = Instant::now();
-        let (res, next_counters_ret, next_pub) = std::thread::scope(|scope| -> Result<_> {
-            let handle = scope.spawn(move || -> Result<(Vec<u64>, PackedPublicLeaves)> {
+        let (res, next_counters_ret, next_pub, gpu_ms, next_pack_ms) = std::thread::scope(|scope| -> Result<_> {
+            let handle = scope.spawn(move || -> Result<(Vec<u64>, PackedPublicLeaves, f64)> {
+                let tp = Instant::now();
                 let packed = pack_batch_public_leaves(
                     program_ref,
-                    desc_ref,
-                    public_len,
+                    meta_ref,
                     public_bool_count,
                     public_field_count,
-                    epoch_hash,
-                    pool_address,
                     &next_counters,
                 )?;
-                Ok((next_counters, packed))
+                let pms = tp.elapsed().as_secs_f64() * 1000.0;
+                Ok((next_counters, packed, pms))
             });
+            let tg = Instant::now();
             let res = worker_ref.run(&pub_buf, &n_counters, target, job.generation as u32, false)?;
-            let (next_counters_ret, next_pub) = match handle.join() {
+            let gpu_only_ms = tg.elapsed().as_secs_f64() * 1000.0;
+            let (next_counters_ret, next_pub, pms) = match handle.join() {
                 Ok(r) => r?,
                 Err(_) => bail!("pack thread panicked"),
             };
-            Ok((res, next_counters_ret, next_pub))
+            Ok((res, next_counters_ret, next_pub, gpu_only_ms, pms))
         })?;
-        let gpu_ms = t_run.elapsed().as_secs_f64() * 1000.0;
+        let _ = pack_ms;
+        let pack_ms = next_pack_ms;
         prefetched = Some(PrefetchedBatch {
             epoch_hash: job.epoch_hash,
             generation: job.generation,
@@ -1297,22 +1505,15 @@ fn mining_loop(
 
         if res.hit_count > 0 {
             let n_hits = res.hit_count.min(64) as usize;
-            // Give an in-flight same-epoch job_id rotation (F2Pool pushes a new job_id
-            // with identical epoch_hash) a moment to arrive, then submit against the
-            // latest job_id for the same epoch. A hit from an older epoch is stale.
-            let mut submit_job: Option<(String, u64)> = None;
-            for _ in 0..12 {
-                std::thread::sleep(Duration::from_millis(100));
-                let latest = shared.read().unwrap().job.clone();
-                if let Some(latest_job) = latest {
-                    if latest_job.epoch_hash == job.epoch_hash {
-                        submit_job = Some((latest_job.job_id, latest_job.generation));
-                    } else {
-                        submit_job = None;
-                        break;
-                    }
+            // Submit against the latest job_id known for this epoch immediately
+            // (never stall the GPU worker waiting for a possible job rotation).
+            // A hit from an older epoch is stale.
+            let submit_job: Option<(String, u64)> = match shared.read().unwrap().job.clone() {
+                Some(latest_job) if latest_job.epoch_hash == job.epoch_hash => {
+                    Some((latest_job.job_id, latest_job.generation))
                 }
-            }
+                _ => None,
+            };
             for hit in &res.hits[..n_hits] {
                 let Some((ref job_id, latest_generation)) = submit_job else {
                     info!(

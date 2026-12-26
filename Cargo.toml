@@ -20,10 +20,12 @@ full = [
   "dep:snarkvm-console-program",
   "dep:snarkvm-console-collections",
   "dep:snarkvm-console-algorithms",
+  "dep:snarkvm-algorithms",
   "dep:snarkvm-circuit-network",
   "dep:snarkvm-circuit-environment",
   "dep:snarkvm-circuit-types",
   "dep:rand_chacha",
+  "dep:rand",
   "dep:tokio",
   "dep:native-tls",
   "dep:tokio-native-tls",
@@ -47,6 +49,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 native-tls = { version = "0.2", optional = true }
 tokio-native-tls = { version = "0.3", optional = true }
 rand_chacha = { version = "0.10", optional = true }
+rand = { version = "0.10", optional = true }
 snarkvm-ledger-puzzle = { version = "5.1.0", optional = true }
 snarkvm-ledger-puzzle-epoch = { version = "5.1.0", optional = true }
 snarkvm-console-network = { version = "5.1.0", optional = true }
@@ -55,6 +58,7 @@ snarkvm-console-types = { version = "5.1.0", optional = true }
 snarkvm-console-program = { version = "5.1.0", optional = true }
 snarkvm-console-collections = { version = "5.1.0", optional = true }
 snarkvm-console-algorithms = { version = "5.1.0", optional = true }
+snarkvm-algorithms = { version = "5.1.0", optional = true }
 snarkvm-circuit-network = { version = "5.1.0", optional = true }
 snarkvm-circuit-environment = { version = "5.1.0", optional = true }
 snarkvm-circuit-types = { version = "5.1.0", optional = true }

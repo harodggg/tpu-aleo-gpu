@@ -29,6 +29,8 @@ type CreateFn = unsafe extern "C" fn(
     *const u32,
     *const u32,
     *const u32,
+    *const u32,
+    *const u32,
 ) -> *mut c_void;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 type RunFn = unsafe extern "C" fn(
@@ -109,17 +111,9 @@ impl GpuWorker {
             // sparse Merkle tree nodes (only padding-free internal nodes; leaf hashes
             // are fused into bottom_hash_kernel). Keep ~18GiB budget so large epochs
             // still fit on a 24GB RTX 4090.
-            let max_leaves = program.padded_leaves;
-            let num_nodes = (max_leaves - 1) / 7;
-            let mut sparse_nodes = 0u64;
-            let mut divisor = 8u64;
-            while divisor <= max_leaves as u64 {
-                sparse_nodes += (program.raw_leaves as u64 + divisor - 1) / divisor;
-                divisor *= 8;
-            }
             // The tree buffer also serves as the temporary LC result cache during
-            // witness generation, so it must hold max(sparse_nodes, lc_count) slots.
-            let tree_slots = (sparse_nodes as u32).max(program.lcs.len() as u32);
+            // witness generation, so it must hold max(compact_tree_nodes, lc_count) slots.
+            let tree_slots = program.compact_tree_nodes.max(program.lcs.len() as u32);
             let per_witness = (program.field_count as u64) * 32
                 + ((program.bool_count as u64 + 7) / 8)
                 + (tree_slots as u64) * 32;
@@ -148,6 +142,7 @@ impl GpuWorker {
             // Levels 0..=9 zero-subtree hashes (Z0 = zero leaf hash, Zl = parent(Z(l-1) x8)).
             let zero_subtrees = crate::merkle_cpu::zero_subtree_hashes(9);
             let one_leaf_hash = crate::merkle_cpu::one_leaf_hash_words();
+            let bool_parent_hashes = crate::merkle_cpu::bool_parent_hashes();
             let worker = create(
                 program.ops.as_ptr(),
                 program.ops.len() as u32,
@@ -169,6 +164,8 @@ impl GpuWorker {
                 empty_hash.as_ptr(),
                 zero_subtrees.as_ptr(),
                 one_leaf_hash.as_ptr(),
+                bool_parent_hashes.as_ptr(),
+                program.leaf_class.as_ptr(),
             );
             let last_error_str = unsafe {
                 let p = last_error();
@@ -259,11 +256,11 @@ impl GpuWorker {
                 if b != 0 {
                     let full_words = n_usize / 32;
                     for g in 0..full_words {
-                        bools[slot * nwords + g] = u32::MAX;
+                        bools[g * nb + slot] = u32::MAX;
                     }
                     let rem = n_usize % 32;
                     if rem != 0 {
-                        bools[slot * nwords + full_words] = (1u32 << rem) - 1;
+                        bools[full_words * nb + slot] = (1u32 << rem) - 1;
                     }
                 }
             } else {

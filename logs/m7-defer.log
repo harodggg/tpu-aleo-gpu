@@ -1,0 +1,12 @@
+[2m2026-12-26T01:36:36.430809Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=196608 elapsed=0.124s rate=1579188.80 proof/s
+[2m2026-12-26T01:36:36.430823Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=12.920
+[2m2026-12-26T01:36:36.430824Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE materialize avg_ms=9.575
+[2m2026-12-26T01:36:36.430826Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE bottom_hash avg_ms=5.169
+[2m2026-12-26T01:36:36.430827Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE parent_hash avg_ms=12.772
+[2m2026-12-26T01:36:36.430829Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=41.466
+[2m2026-12-26T01:36:38.000832Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=262144 elapsed=0.156s rate=1678839.26 proof/s
+[2m2026-12-26T01:36:38.000848Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=24.375
+[2m2026-12-26T01:36:38.000849Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE materialize avg_ms=17.961
+[2m2026-12-26T01:36:38.000852Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE bottom_hash avg_ms=9.575
+[2m2026-12-26T01:36:38.000853Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE parent_hash avg_ms=24.200
+[2m2026-12-26T01:36:38.000855Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=78.036

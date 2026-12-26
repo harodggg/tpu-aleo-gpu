@@ -1,0 +1,19 @@
+EH=afc145816e7fa9316f1984e6e2fdd5ae0dc86d9beb3ea538a18439c1289ffd0d
+===VERIFY_TRACE_B1
+[2m2026-12-26T02:21:17.491961Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-26T02:21:17.491973Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===VERIFY_TRACE_B64
+[2m2026-12-26T02:21:18.801738Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-26T02:21:18.801750Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===VERIFY_TRACE_B4096_PIPE
+[2m2026-12-26T02:21:20.120752Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m expected_checked=30624 mismatches=0 gpu_target=1 cpu_target=1 target_match=true
+[2m2026-12-26T02:21:20.120764Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m VERIFY OK: 30624 private leaves bit-exact + proof_target matches CPU
+===VERIFY_EPOCH_70456
+[2m2026-12-26T02:21:22.268045Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch: compiled ops=6496 terms=11626 raw_leaves=27425 padded=32768
+[2m2026-12-26T02:21:22.710910Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch result: leaves_checked=27425 mismatches=0 gpu_target=1 cpu_target=1 snarkvm_target=1 stock_target=1 target_match=true
+[2m2026-12-26T02:21:22.710932Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m VERIFY EPOCH OK: all leaves bit-exact + proof_target matches CPU
+===VERIFY_EPOCH_CURRENT
+[2m2026-12-26T02:21:25.249218Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch: compiled ops=12543 terms=18248 raw_leaves=45939 padded=262144
+[2m2026-12-26T02:21:26.114440Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m verify-epoch result: leaves_checked=45939 mismatches=0 gpu_target=1 cpu_target=1 snarkvm_target=1 stock_target=1 target_match=true
+[2m2026-12-26T02:21:26.114459Z[0m [32m INFO[0m [2maleo_gpu_prover::miner[0m[2m:[0m VERIFY EPOCH OK: all leaves bit-exact + proof_target matches CPU
+afc145816e7fa9316f1984e6e2fdd5ae0dc86d9beb3ea538a18439c1289ffd0d

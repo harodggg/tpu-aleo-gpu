@@ -119,6 +119,25 @@ impl<E: Environment, I: IntegerType> Integer<E, I> {
             // Instead of multiplying the bits of `self` and `other`, witness the integer product.
             let product: Integer<E, I> = witness!(|this, that| this.mul_wrapped(&that));
 
+            // Record witness ops for the witnessed product bits: they are the low bits of
+            // the exact field product `this * that` (mod 2^width).
+            {
+                let lc_a: LinearCombination<E::BaseField> = this.to_field().into();
+                let lc_b: LinearCombination<E::BaseField> = that.to_field().into();
+                for (bit_idx, bit) in product.bits_le.iter().enumerate() {
+                    if let Some(out) = bit.as_single_variable() {
+                        E::trace_witness_op_imm(
+                            "mul_to_bit",
+                            &out,
+                            &lc_a,
+                            &lc_b,
+                            &lc_a,
+                            bit_idx as u32,
+                        );
+                    }
+                }
+            }
+
             // Check that the computed product is equal to witnessed product, in the base field.
             // Note: The multiplication is safe as the field twice as large as the maximum integer type supported.
             E::enforce(|| (this.to_field(), that.to_field(), product.to_field()))

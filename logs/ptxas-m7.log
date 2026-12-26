@@ -1,0 +1,61 @@
+cuda/gpu_kernel.cu(1488): warning #177-D: variable "nwords_full" was declared but never referenced
+      const uint32_t nwords_full = n / 32u;
+                     ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+ptxas info    : 0 bytes gmem, 712 bytes cmem[3]
+ptxas info    : Compiling entry function '_Z14witness_kernelILb0EEvPK5GpuOpjPK7GpuTermPK5GpuLcPK9GpuBitOutP2FeSD_Pjjj' for 'sm_89'
+ptxas info    : Function properties for _Z14witness_kernelILb0EEvPK5GpuOpjPK7GpuTermPK5GpuLcPK9GpuBitOutP2FeSD_Pjjj
+    128 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 90 registers, 128 bytes cumulative stack size, 424 bytes cmem[0], 88 bytes cmem[2]
+ptxas info    : Function properties for _Z7lc_evalPK7GpuTermPK5GpuLcP2FejPKS5_PKjjjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function '_Z14witness_kernelILb1EEvPK5GpuOpjPK7GpuTermPK5GpuLcPK9GpuBitOutP2FeSD_Pjjj' for 'sm_89'
+ptxas info    : Function properties for _Z14witness_kernelILb1EEvPK5GpuOpjPK7GpuTermPK5GpuLcPK9GpuBitOutP2FeSD_Pjjj
+    160 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 106 registers, 160 bytes cumulative stack size, 424 bytes cmem[0], 152 bytes cmem[2]
+ptxas info    : Function properties for _Z11fe_inv_montRK2Fe
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7lc_evalPK7GpuTermPK5GpuLcP2FejPKS5_PKjjjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function '_Z15finalize_kernelPmPKmjmjS_PjP6GpuHitjj' for 'sm_89'
+ptxas info    : Function properties for _Z15finalize_kernelPmPKmjmjS_PjP6GpuHitjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, 424 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z18parent_hash_kernelPmjPKjjS1_jjjj' for 'sm_89'
+ptxas info    : Function properties for _Z18parent_hash_kernelPmjPKjjS1_jjjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 96 registers, 408 bytes cmem[0], 16 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z18level2_hash_kernelPmPKjS1_PKmPKhS1_jjjjjjS1_j' for 'sm_89'
+ptxas info    : Function properties for _Z18level2_hash_kernelPmPKjS1_PKmPKhS1_jjjjjjS1_j
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 96 registers, 436 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z24field_parent_hash_kernelPK2FePKjS3_S3_jPmjjjj' for 'sm_89'
+ptxas info    : Function properties for _Z24field_parent_hash_kernelPK2FePKjS3_S3_jPmjjjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 96 registers, 416 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z22bool_parent_lut_kernelPKjjS0_S0_PKmPmjjjj' for 'sm_89'
+ptxas info    : Function properties for _Z22bool_parent_lut_kernelPKjjS0_S0_PKmPmjjjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 24 registers, 416 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z22field_leaf_hash_kernelP2Fejj' for 'sm_89'
+ptxas info    : Function properties for _Z22field_leaf_hash_kernelP2Fejj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, 368 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z20pow2_selftest_kernelPK2FejS1_jPj' for 'sm_89'
+ptxas info    : Function properties for _Z20pow2_selftest_kernelPK2FejS1_jPj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 50 registers, 392 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z18materialize_kernelPK2FePKjS3_PS_jjjjj' for 'sm_89'
+ptxas info    : Function properties for _Z18materialize_kernelPK2FePKjS3_PS_jjjjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, 404 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z19deferred_inv_kernelPK5GpuOpjPK7GpuTermPK5GpuLcP2FeS9_PKjjjj' for 'sm_89'
+ptxas info    : Function properties for _Z19deferred_inv_kernelPK5GpuOpjPK7GpuTermPK5GpuLcP2FeS9_PKjjjj
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 78 registers, 32 bytes cumulative stack size, 420 bytes cmem[0], 36 bytes cmem[2]
+ptxas info    : Function properties for _Z11fe_inv_montRK2Fe
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7lc_evalPK7GpuTermPK5GpuLcP2FejPKS5_PKjjjj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads

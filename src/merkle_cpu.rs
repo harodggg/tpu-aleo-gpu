@@ -94,6 +94,27 @@ pub fn one_leaf_hash_words() -> [u32; 8] {
     out
 }
 
+/// Parent hashes for all 256 combinations of 8 boolean leaves.
+/// Bit j of `code` selects the one-leaf hash (1) or zero-leaf hash (0) for
+/// child j. Returned as a flat little-endian u32 array (8 u32 = 4 u64 words
+/// per code) matching the GPU tree digest layout.
+pub fn bool_parent_hashes() -> Vec<u32> {
+    let zero = sha3_256(&[0u8; DIGEST]);
+    let one = sha3_256(&leaf_preimage_from_limbs(&[1u64, 0, 0, 0]));
+    let mut out = Vec::with_capacity(256 * 8);
+    for code in 0..256u32 {
+        let mut children = [[0u8; DIGEST]; ARITY];
+        for (j, child) in children.iter_mut().enumerate() {
+            *child = if (code >> j) & 1 != 0 { one } else { zero };
+        }
+        let h = sha3_256(&path_preimage(&children));
+        for i in 0..8 {
+            out.push(u32::from_le_bytes(h[i * 4..(i + 1) * 4].try_into().unwrap()));
+        }
+    }
+    out
+}
+
 /// Constant hashes for all-padding subtrees at levels 0..=max_level.
 /// Level 0 is the zero leaf hash (`sha3(0x00 * 32)`); level l is the parent
 /// hash of 8 identical level-(l-1) hashes. Returned as a flat little-endian

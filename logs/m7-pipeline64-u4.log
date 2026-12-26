@@ -1,0 +1,3 @@
+[2m2026-12-26T01:55:10.723064Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m BENCH RESULT: proofs=393216 elapsed=0.202s rate=1949965.07 proof/s
+[2m2026-12-26T01:55:10.723080Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE witness avg_ms=52.082
+[2m2026-12-26T01:55:10.723085Z[0m [32m INFO[0m [2maleo_gpu_prover[0m[2m:[0m PROFILE total_event avg_ms=100.802

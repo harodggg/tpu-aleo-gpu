@@ -378,3 +378,131 @@ Notes:
 - `bench-trace --profile` prints per-phase CUDA event timings (H2D / witness / bottom_hash
   / parent_hash / finalize / total).
 - First version targets only RTX 4090 (`-arch=sm_89`).
+
+## Optimization M7 (structural witness dedup + accelerated Merkle + pipelined dual-stream)
+
+Implemented:
+
+- **Complete integer witness tracing (bit-exact on new epochs)**:
+  - `patches/snarkvm-circuit-types-integers-5.1.0/src/add_checked.rs`,
+    `mul_checked.rs`, `pow_checked.rs`, `div_wrapped.rs` now emit `field_to_bit`,
+    grouped `mul_to_bit` (GPU kind 17), and `udivbit` witness ops for existing
+    private variables (no synthetic leaves).
+  - `udivbit` ops sharing dividend/divisor/width are grouped (GPU kind 19) so the
+    integer division runs once and all requested quotient/remainder bits are
+    extracted from the single run.
+  - Verified real epochs during the session: 70442, 70445, 70446, 70455, 70456
+    (27,425 leaves), and the 45,939-leaf epoch (`afc14581...`) — 0 leaf mismatches
+    and GPU/CPU/snarkVM/stock proof targets match.
+- **Structural witness-op dedup** (`src/trace.rs`):
+  - duplicate ops with structurally identical operand LCs are aliased/shared and
+    executed once; commutative witness ops (`mul`, bool ops, `field_neq`,
+    `mac`, `mul_to_bit`) normalize operand order in the dedup key.
+  - On the small trace compiled ops drop to **7,542** (field 778 / bool 16,677),
+    terms **10,906**, LCs **955**; on epoch 70456: **6,496 ops / 11,626 terms /
+    905 LCs** (712 field, 15,139 bool).
+- **Bool-parent SHA3 LUT** (`merkle_cpu.rs::bool_parent_hashes`):
+  - any bottom parent whose 8 children are boolean/padding leaves has only 256
+    possible digests; a 256-entry precomputed table resolves it directly from the
+    8-bit child pattern. On epoch 70456, 3,007/3,157 bottom parents become LUT
+    lookups; 3,453/3,891 on the small trace.
+- **Compact structural Merkle tree**:
+  - only unique structural node classes are stored per level (field-bearing bottom
+    parents + unique higher parents); duplicate nodes map through device slot maps
+    instead of being copied/hashed again (`gpu_kernel.cu` `Level2Loader`,
+    `ParentTreeLoader`).
+  - small trace tree drops from 4,448 sparse nodes to **461-543 stored nodes**;
+    epoch 70456 needs only **461** stored nodes (917 slots incl. LC cache).
+  - the tree buffer is still reused as the per-witness LC cache during witness
+    generation, keeping VRAM low.
+- **Deferred batch field inversions**:
+  - `field_inv_or_one` ops whose output leaf is never consumed by another witness
+    op are moved to GPU kind 18 and executed after the main witness loop.
+  - all independent inverse operands of a witness are multiplied together, inverted
+    by **one Fermat inversion per witness**, then recovered by a prefix-product
+    backward pass; zero inputs produce one exactly like `field_inv_or_one`.
+  - cuts the 10-11 inverse ops per witness from ~10 warp Fermat streams to 1.
+  - non-deferred inverse ops (`inv`/`div`/consumed `field_inv_or_one`) still have a
+    full fallback template instantiation (`witness_kernel<true>`), so semantics are
+    preserved for any trace; the lean `<false>` kernel drops from 106 to 90 regs.
+- **Word-major packed boolean layout**:
+  - bool storage is now `bool_word[w >> 5][slot]` (one row per 32-witness word),
+    making each warp's sequence of bool slot loads/stores contiguous; public packer
+    emits the same word-major layout and uploads via `cudaMemcpy2D`.
+- **Witness micro-optimizations**:
+  - `struct alignas(16) Fe` enabling 128-bit vector loads/stores (ptxas emits
+    `LDG.E.128` / `STG.E.128`);
+  - 32-bit field/slot index arithmetic in hot witness/LC/hash paths (fits the 18GiB
+    device budget);
+  - 2D-grid hash kernels (`dim3(witness_blocks, node_count)`) removing per-element
+    64-bit integer division and using blockDim 64;
+  - Keccak round loop `#pragma unroll 4` (keeps hash kernels at ~92-96 regs so two
+    64-thread hash blocks coexist with the witness kernel on the same SM);
+  - `#pragma unroll 4` partial unroll chosen over full unroll (full unroll raises
+    parent kernels to 108-117 regs and loses coexistence).
+- **Dual-stream sub-batch pipeline (default for n >= 4096)**:
+  - stream W runs `witness_kernel` + `deferred_inv_kernel` on sub-batch k;
+    stream H waits on that sub-batch's event and runs field leaf hash, field parent
+    hash, level-2 lazy LUT hash, upper parent hashes, and finalize; `K` sub-batches
+    can be tuned with `ALEO_PIPE_K` (default 4) and disabled with `ALEO_NO_PIPE`.
+  - with `--batch 196608`, `sub_n = 49152` gives 6 witness blocks/SM and lets two
+    64-thread hash blocks share the SM; witness (memory-bound) overlaps Keccak
+    (LOP3/SHF ALU-bound).
+- **Fast direct public-input packer**:
+  - `src/miner.rs` generates public inputs directly with `Field::rand` / rand
+    integer/boolean sampling identical to `EpochProgram::construct_inputs`, validated
+    at epoch setup against the reference `public_leaves_for_counter` for counters
+    0, 1, 0x1234_5678. Pack time at batch 131k drops from ~380 ms to ~54 ms and is
+    hidden by CPU/GPU prefetch overlap.
+- **Immediate hit submission**: removed the 1.2 s job-rotation wait in the mining
+  loop so hits submit against the latest same-epoch job_id immediately.
+- `ALEO_DUMP_TRACE=<path>` in `verify-epoch` dumps a captured ZPUT1 trace for
+  profiling/benchmarking real epochs.
+
+Final ptxas notes (`gpu_kernel.cu`, sm_89): 0 spill loads/stores for all kernels;
+lean witness 90 regs / 128B stack, full witness 106 regs / 160B, deferred_inv 78
+regs, field_leaf 71-72 regs, parent/level2/field_parent 92-96 regs, 0 stack in hash
+kernels; field leaf hash uses two 128-bit loads per Fe.
+
+Real RTX 4090 results (`logs/verify-m7.log`, `logs/opt-m7-vast4090.log`,
+`logs/m7-*.log`, `logs/live-miner-m7.log`):
+
+| Test | M6 | M7 | vs M6 |
+| --- | ---: | ---: | ---: |
+| verify-trace batch 1 / 64 / 4096 | 0 mismatch | **0 mismatch** (30,624 leaves) | — |
+| verify-epoch epoch 70456 (27,425 leaves) | — | **0 mismatch**, targets all match | — |
+| verify-epoch current large epoch (45,939 leaves) | 0 mismatch (other epoch) | **0 mismatch**, targets all match | — |
+| bench small trace, non-pipe batch 65,536 | 310.1k proof/s | **1,734,900 proof/s** | **5.60x** |
+| bench small trace, pipeline batch 196,608 | — | **1,880,206 proof/s** | **6.06x** |
+| bench live small epoch70456 trace, pipeline batch 196,608 | — | **1,971,425 proof/s** (run up to 2.04M) | — |
+| live F2Pool epoch70456 (27,425 leaves) | — | **~1.78M proof/s** GPU worker, shares accepted | — |
+| live F2Pool current large epoch (45,939 leaves), batch196,608 | ~180k proof/s (older 62k leaf epoch) | **~1.14M proof/s**, accepted, **rejected=0** | — |
+
+Final benchmark phase profiles:
+- Small trace non-pipe batch 65,536: witness 10.978 ms, field-leaf hash 9.815 ms,
+  field-parent hash 4.760 ms, upper parent hash 11.187 ms, finalize 0.117 ms,
+  H2D 0.885 ms, total 37.741 ms (1.735M proof/s).
+- Live epoch 70456 trace pipeline batch 196,608: witness stream 59.78 ms,
+  total_event 99.71 ms, 589,824 proofs in 0.299 s (1.971M proof/s).
+- Live large epoch 45,939 leaves, batch 196,608: `GPU WORKER stats ... gpu_ms ~172`,
+  `GLOBAL stats ... rate ~1.14 Mproof/s`, `SHARE ACCEPTED` ids observed with
+  `rejected=0`.
+
+Hardware-roof notes (honest limits on one RTX 4090):
+- Reference SHA3/Keccak is at the GPU bitwise-ALU roof: the full-unroll/u4 SASS is
+  ~186 instructions/round (≈130 `LOP3.LUT` + 56 `SHF` per round, 4,468 per perm),
+  and hash kernels sustain ≈18.8T lane-instr/s, ≈95% of the measured `LOP3`/`SHF`
+  microbenchmark roof (~19.0-19.7T lane-instr/s).
+- Epoch 70456 needs ~1,572 Keccak permutations/witness after bool LUT + structural
+  tree dedup (≈650 field-leaf + 300 field bottom-parent + 622 upper-parent perms),
+  giving a hash-only ALU ceiling of ~2.5-2.6M proof/s before witness/power effects;
+  the measured end-to-end pipeline ceiling is ~2.0M proof/s on that epoch.
+- Under sustained load the card draws ~443-446W against the default 450W limit,
+  clocking ~2.61-2.72GHz (max SM 3.135GHz, temp ~51-53C). Power limit was left at
+  the vendor default (no overclock).
+- **100M proof/s is not physically achievable on a single RTX 4090** with exact Aleo
+  PoSW semantics: it would require ~50x more ALU throughput (or 50+ GPUs); the
+  current implementation is at the single-card SHA3/Keccak + HBM roof, while
+  remaining smaller wins are already in the low single-digit percent range.
+- Production live path still uses the EC2 TCP relay `/etc/hosts` mapping for
+  `aleo.f2pool.com`; worker `harodggg.gpu` remained alive with `rejected=0`.

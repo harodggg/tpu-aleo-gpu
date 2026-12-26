@@ -106,6 +106,23 @@ impl<E: Environment, I: IntegerType> AddChecked<Self> for Integer<E, I> {
 
             // Check that the computed sum is equal to the witnessed sum, in the base field.
             let computed_sum = self.to_field() + other.to_field();
+            // Record witness ops for the witnessed sum bits: they are the low bits of
+            // the exact field sum `self + other` (mod 2^width).
+            {
+                let lc: LinearCombination<E::BaseField> = (&computed_sum).into();
+                for (bit_idx, bit) in sum.bits_le.iter().enumerate() {
+                    if let Some(out) = bit.as_single_variable() {
+                        E::trace_witness_op_imm(
+                            "field_to_bit",
+                            &out,
+                            &lc,
+                            &lc,
+                            &lc,
+                            bit_idx as u32,
+                        );
+                    }
+                }
+            }
             let witnessed_sum = sum.to_field();
             E::assert_eq(computed_sum, witnessed_sum).expect("Unsigned integer addition constraint unsatisfied");
 
